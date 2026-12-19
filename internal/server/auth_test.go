@@ -189,4 +189,40 @@ func TestServer_GlobalAuthMiddleware(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("both configured: public Discover reads stay open with no credentials", func(t *testing.T) {
+		mw := CreateGlobalAuthMiddleware(bothCfg)
+		for _, path := range []string{
+			"/api/hub/popular",
+			"/api/hub/search?q=qwen",
+			"/api/hub/repo/some-org/some-model",
+			"/api/hub/detail/some-org/some-model",
+		} {
+			r := httptest.NewRequest(http.MethodGet, path, nil)
+			w := httptest.NewRecorder()
+			mw(final).ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Errorf("GET %s with no credentials: status = %d, want 200", path, w.Code)
+			}
+		}
+	})
+
+	t.Run("both configured: hub writes and hardware stay gated with no credentials", func(t *testing.T) {
+		mw := CreateGlobalAuthMiddleware(bothCfg)
+		reqs := []*http.Request{
+			httptest.NewRequest(http.MethodPost, "/api/hub/download", nil),
+			httptest.NewRequest(http.MethodPost, "/api/hub/download/cancel", nil),
+			httptest.NewRequest(http.MethodPost, "/api/hub/downloads/clear", nil),
+			httptest.NewRequest(http.MethodPost, "/api/hub/delete", nil),
+			httptest.NewRequest(http.MethodGet, "/api/hub/downloads", nil),
+			httptest.NewRequest(http.MethodGet, "/api/hub/hardware", nil),
+		}
+		for _, r := range reqs {
+			w := httptest.NewRecorder()
+			mw(final).ServeHTTP(w, r)
+			if w.Code != http.StatusUnauthorized {
+				t.Errorf("%s %s with no credentials: status = %d, want 401", r.Method, r.URL.Path, w.Code)
+			}
+		}
+	})
 }

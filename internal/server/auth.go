@@ -17,12 +17,46 @@ import (
 // deployments (load balancers, k8s liveness/readiness probes).
 var globalAuthPathSkips = []string{"/health", "/wol-health"}
 
+// globalAuthPublicHubReads lists read-only Discover endpoints that bypass
+// auth. They proxy only public HuggingFace data (repo listings, file lists,
+// model cards), so anonymous visitors can browse and compare models without
+// credentials. Everything that touches this machine (downloads, deletes,
+// hardware details) stays gated, as do the settings endpoints.
+var globalAuthPublicHubReads = []string{
+	"/api/hub/popular",
+	"/api/hub/search",
+	"/api/hub/repo/",
+	"/api/hub/detail/",
+}
+
+// isPublicHubRead reports whether r is an anonymous-safe Discover read: a
+// GET (or HEAD) of a public hub listing. Mutating hub calls (POST download,
+// cancel, clear, delete) and operational reads (downloads, hardware) are not
+// listed and stay gated.
+func isPublicHubRead(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	for _, path := range globalAuthPublicHubReads {
+		if strings.HasSuffix(path, "/") {
+			if strings.HasPrefix(r.URL.Path, path) {
+				return true
+			}
+		} else if r.URL.Path == path {
+			return true
+		}
+	}
+	return false
+}
+
 // CreateGlobalAuthMiddleware returns middleware that gates every request
 // llama-swap serves (the UI, /metrics, and inference/API routes alike)
 // when either apiKeys or auth.username/password is configured. /health and
-// /wol-health are always exempt (see globalAuthPathSkips), regardless of
-// configuration, since they return no sensitive data and are relied on by
-// monitoring/load-balancer health probes. A request to any other route is
+// /wol-health are always exempt (see globalAuthPathSkips), as are the
+// read-only Discover endpoints (see globalAuthPublicHubReads), regardless of
+// configuration. Health probes return no sensitive data and are relied on by
+// monitoring/load balancers; Discover reads proxy only public HuggingFace
+// data. A request to any other route is
 // admitted if it presents *either* a valid API key (Authorization: Bearer,
 // Authorization: Basic password field, or x-api-key, unchanged from
 // before) *or* valid HTTP Basic Auth username/password. When neither
@@ -45,6 +79,10 @@ func CreateGlobalAuthMiddleware(cfg config.Config) chain.Middleware {
 					next.ServeHTTP(w, r)
 					return
 				}
+			}
+			if isPublicHubRead(r) {
+				next.ServeHTTP(w, r)
+				return
 			}
 
 			provided := extractAPIKey(r)

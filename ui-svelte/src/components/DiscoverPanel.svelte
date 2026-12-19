@@ -153,7 +153,7 @@
           <option value="downloads">Most downloads</option>
           <option value="likes">Most likes</option>
           <option value="lastModified">Recently updated</option>
-          <option value="id">Name (A–Z)</option>
+          <option value="id">Name (A-Z)</option>
         </select>
       </div>
     {/if}
@@ -202,7 +202,7 @@
               {#if supportsToolCalling(repo.tags)}
                 <span
                   class="px-1.5 py-0.5 rounded border border-teal-500/50 text-teal-700 dark:text-teal-400"
-                  title="Tagged by the uploader as supporting tool/function calling. Not verified by llama-swap — check the model card."
+                  title="Tagged by the uploader as supporting tool/function calling. Not verified by llama-swap, so check the model card."
                 >
                   tool calling
                 </span>
@@ -244,11 +244,11 @@
                           {#if fit.level !== "unknown"}
                             <span class="relative group inline-block mr-2">
                               <span
-                                class="text-xs px-1.5 py-0.5 rounded cursor-help
-                                  {fit.level === 'great' ? 'bg-green-600/20 text-green-600 dark:text-green-400' : ''}
-                                  {fit.level === 'good' ? 'bg-teal-600/20 text-teal-700 dark:text-teal-400' : ''}
-                                  {fit.level === 'tight' ? 'bg-amber-500/20 text-amber-700 dark:text-amber-400' : ''}
-                                  {fit.level === 'too-large' ? 'bg-red-600/20 text-red-600 dark:text-red-400' : ''}">{fit.label}</span>
+                                class="text-xs font-semibold px-1.5 py-0.5 rounded cursor-help text-white
+                                  {fit.level === 'great' ? 'bg-green-600' : ''}
+                                  {fit.level === 'good' ? 'bg-teal-600' : ''}
+                                  {fit.level === 'tight' ? 'bg-amber-600' : ''}
+                                  {fit.level === 'too-large' ? 'bg-red-600' : ''}">{fit.label}</span>
                               <span
                                 class="absolute bottom-full right-0 mb-2 w-72 px-3 py-2 bg-gray-900 text-white text-xs rounded-md
                                   opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none
@@ -259,7 +259,7 @@
                             </span>
                           {/if}
                           {#if file.downloaded || completedFiles.has(`${repo.id}/${file.name}`)}
-                            <span class="status status--ready">Downloaded ✓</span>
+                            <span class="status status--ready">Downloaded</span>
                           {:else if activeFiles.has(`${repo.id}/${file.name}`)}
                             <span class="status status--starting">downloading</span>
                           {:else}

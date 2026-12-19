@@ -47,13 +47,13 @@ export function rateModelFit(sizeBytes: number, hw: Hardware | null): ModelFit {
     return {
       level: "tight",
       label: "Tight",
-      reason: `${est} Uses 80–95% of your ${gb(hw.ramMB)} RAM — it may load, but expect swapping and slow generation, with little room left for the KV cache.`,
+      reason: `${est} Uses 80-95% of your ${gb(hw.ramMB)} RAM. It may load, but expect swapping and slow generation, with little room left for the KV cache.`,
     };
   }
   return {
     level: "too-large",
     label: "Too large",
-    reason: `${est} Exceeds 95% of your ${gb(hw.ramMB)} RAM — it will not fit in memory on this machine. Pick a smaller quantization of this model instead.`,
+      reason: `${est} Exceeds 95% of your ${gb(hw.ramMB)} RAM, so it will not fit in memory on this machine. Pick a smaller quantization of this model instead.`,
   };
 }
 
@@ -69,11 +69,11 @@ export function typeHint(pipelineTag: string): string {
   switch (pipelineTag) {
     case "feature-extraction":
     case "sentence-similarity":
-      return "embedding model — not for chat";
+      return "embedding model (not for chat)";
     case "image-text-to-text":
-      return "vision model — may need an mmproj file";
+      return "vision model (may need an mmproj file)";
     case "text-to-image":
-      return "image generation — needs stable-diffusion.cpp";
+      return "image generation (needs stable-diffusion.cpp)";
     default:
       return "";
   }
