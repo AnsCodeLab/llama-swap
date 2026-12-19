@@ -8,12 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/shirou/gopsutil/v4/mem"
-
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/hub"
 	"github.com/mostlygeek/llama-swap/internal/process"
-	"github.com/mostlygeek/llama-swap/internal/router"
+	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
 const hubSearchLimit = 30
@@ -22,7 +20,7 @@ const hubSearchLimit = 30
 // modelsDir are required.
 func (s *Server) hubEnabled(w http.ResponseWriter, r *http.Request) bool {
 	if s.hub == nil || s.cfg.ModelsDir == "" {
-		router.SendResponse(w, r, http.StatusServiceUnavailable,
+		swaputil.SendResponse(w, r, http.StatusServiceUnavailable,
 			"hub downloads are disabled: set modelsDir in the configuration file")
 		return false
 	}
@@ -40,7 +38,7 @@ func (s *Server) handleHubPopular(w http.ResponseWriter, r *http.Request) {
 	}
 	repos, err := s.hub.Search(r.Context(), s.cfg.HubToken, "", hubSearchLimit)
 	if err != nil {
-		router.SendResponse(w, r, http.StatusBadGateway, err.Error())
+		swaputil.SendResponse(w, r, http.StatusBadGateway, err.Error())
 		return
 	}
 	sendJSON(w, repos)
@@ -52,12 +50,12 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
-		router.SendResponse(w, r, http.StatusBadRequest, "missing query parameter q")
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "missing query parameter q")
 		return
 	}
 	repos, err := s.hub.Search(r.Context(), s.cfg.HubToken, q, hubSearchLimit)
 	if err != nil {
-		router.SendResponse(w, r, http.StatusBadGateway, err.Error())
+		swaputil.SendResponse(w, r, http.StatusBadGateway, err.Error())
 		return
 	}
 	sendJSON(w, repos)
@@ -69,12 +67,12 @@ func (s *Server) handleHubRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	repo := r.PathValue("repo")
 	if !hub.ValidRepoName(repo) {
-		router.SendResponse(w, r, http.StatusBadRequest, "invalid repo name, expected org/name")
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid repo name, expected org/name")
 		return
 	}
 	files, err := s.hub.ListFiles(r.Context(), s.cfg.HubToken, repo, s.cfg.ModelsDir)
 	if err != nil {
-		router.SendResponse(w, r, http.StatusBadGateway, err.Error())
+		swaputil.SendResponse(w, r, http.StatusBadGateway, err.Error())
 		return
 	}
 	if files == nil {
@@ -91,12 +89,12 @@ func (s *Server) handleHubDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	repo := r.PathValue("repo")
 	if !hub.ValidRepoName(repo) {
-		router.SendResponse(w, r, http.StatusBadRequest, "invalid repo name, expected org/name")
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid repo name, expected org/name")
 		return
 	}
 	detail, err := s.hub.RepoDetail(r.Context(), s.cfg.HubToken, repo)
 	if err != nil {
-		router.SendResponse(w, r, http.StatusBadGateway, err.Error())
+		swaputil.SendResponse(w, r, http.StatusBadGateway, err.Error())
 		return
 	}
 	sendJSON(w, detail)
@@ -104,7 +102,7 @@ func (s *Server) handleHubDetail(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHubDownloads(w http.ResponseWriter, r *http.Request) {
 	if s.hub == nil {
-		router.SendResponse(w, r, http.StatusServiceUnavailable, "hub downloads are disabled")
+		swaputil.SendResponse(w, r, http.StatusServiceUnavailable, "hub downloads are disabled")
 		return
 	}
 	sendJSON(w, s.hub.Snapshot())
@@ -119,22 +117,22 @@ func (s *Server) handleHubDownload(w http.ResponseWriter, r *http.Request) {
 		File string `json:"file"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Repo == "" || req.File == "" {
-		router.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with repo and file")
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with repo and file")
 		return
 	}
 	if !hub.ValidRepoName(req.Repo) {
-		router.SendResponse(w, r, http.StatusBadRequest, "invalid repo name, expected org/name")
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid repo name, expected org/name")
 		return
 	}
 
 	files, err := s.hub.ListFiles(r.Context(), s.cfg.HubToken, req.Repo, s.cfg.ModelsDir)
 	if err != nil {
-		router.SendResponse(w, r, http.StatusBadGateway, err.Error())
+		swaputil.SendResponse(w, r, http.StatusBadGateway, err.Error())
 		return
 	}
 	parts := hub.PartSet(files, req.File)
 	if len(parts) == 0 {
-		router.SendResponse(w, r, http.StatusNotFound, "file not found in repo")
+		swaputil.SendResponse(w, r, http.StatusNotFound, "file not found in repo")
 		return
 	}
 
@@ -162,7 +160,7 @@ func (s *Server) handleHubDownload(w http.ResponseWriter, r *http.Request) {
 		Cmd:       cmd,
 	})
 	if err != nil {
-		router.SendResponse(w, r, http.StatusConflict, err.Error())
+		swaputil.SendResponse(w, r, http.StatusConflict, err.Error())
 		return
 	}
 	sendJSON(w, map[string]string{"id": id})
@@ -170,18 +168,18 @@ func (s *Server) handleHubDownload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHubDownloadCancel(w http.ResponseWriter, r *http.Request) {
 	if s.hub == nil {
-		router.SendResponse(w, r, http.StatusServiceUnavailable, "hub downloads are disabled")
+		swaputil.SendResponse(w, r, http.StatusServiceUnavailable, "hub downloads are disabled")
 		return
 	}
 	var req struct {
 		ID string `json:"id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
-		router.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with id")
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with id")
 		return
 	}
 	if !s.hub.Cancel(req.ID) {
-		router.SendResponse(w, r, http.StatusNotFound, "no active download with that id")
+		swaputil.SendResponse(w, r, http.StatusNotFound, "no active download with that id")
 		return
 	}
 	sendJSON(w, map[string]string{"msg": "ok"})
@@ -191,7 +189,7 @@ func (s *Server) handleHubDownloadCancel(w http.ResponseWriter, r *http.Request)
 // from the list so the UI can dismiss them. Active downloads are untouched.
 func (s *Server) handleHubDownloadsClear(w http.ResponseWriter, r *http.Request) {
 	if s.hub == nil {
-		router.SendResponse(w, r, http.StatusServiceUnavailable, "hub downloads are disabled")
+		swaputil.SendResponse(w, r, http.StatusServiceUnavailable, "hub downloads are disabled")
 		return
 	}
 	s.hub.ClearFinished()
@@ -208,27 +206,27 @@ func (s *Server) handleHubDelete(w http.ResponseWriter, r *http.Request) {
 		ModelID string `json:"modelId"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ModelID == "" {
-		router.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with modelId")
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with modelId")
 		return
 	}
 
 	realName, found := s.cfg.RealModelName(req.ModelID)
 	if !found {
-		router.SendResponse(w, r, http.StatusNotFound, "model not found")
+		swaputil.SendResponse(w, r, http.StatusNotFound, "model not found")
 		return
 	}
 	mc := s.cfg.Models[realName]
 
 	if state, running := s.local.RunningModels()[realName]; running && state == process.StateStarting {
-		router.SendResponse(w, r, http.StatusConflict, "model is starting, try again when it is ready")
+		swaputil.SendResponse(w, r, http.StatusConflict, "model is starting, try again when it is ready")
 		return
 	}
-	s.local.Unload(apiUnloadTimeout, realName)
+	s.local.Unload(0, realName)
 
 	deleted, skipped := deleteModelFiles(mc.Cmd, s.cfg.ModelsDir)
 
 	if _, err := s.hub.RemoveModel(realName); err != nil {
-		router.SendResponse(w, r, http.StatusInternalServerError,
+		swaputil.SendResponse(w, r, http.StatusInternalServerError,
 			fmt.Sprintf("failed to update config: %v", err))
 		return
 	}
@@ -240,17 +238,20 @@ func (s *Server) handleHubDelete(w http.ResponseWriter, r *http.Request) {
 // fit. Not gated on modelsDir: it is plain hardware info.
 func (s *Server) handleHubHardware(w http.ResponseWriter, r *http.Request) {
 	ramMB := 0
-	if vm, err := mem.VirtualMemory(); err == nil {
-		ramMB = int(vm.Total / (1024 * 1024))
-	}
 	vramMB := 0
 	gpuName := ""
-	if s.perf != nil {
-		_, gpuStats := s.perf.Current()
-		for _, g := range gpuStats {
-			if g.MemTotalMB > vramMB {
-				vramMB = g.MemTotalMB
-				gpuName = g.Name
+	if s.hardware != nil {
+		ramMB = int(s.hardware.Memory.CapacityBytes / (1024 * 1024))
+		for _, a := range s.hardware.Accelerators {
+			if a.Memory.CapacityBytes == nil {
+				continue
+			}
+			mb := int(*a.Memory.CapacityBytes / (1024 * 1024))
+			if mb > vramMB {
+				vramMB = mb
+				if a.Model != nil {
+					gpuName = *a.Model
+				}
 			}
 		}
 	}

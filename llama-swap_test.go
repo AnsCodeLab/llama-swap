@@ -1,0 +1,215 @@
+package main
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/mostlygeek/llama-swap/internal/config"
+)
+
+func TestConfigureTailcatListener_RequiresModels(t *testing.T) {
+	cfg := config.Config{}
+	err := configureTailcatListener(&cfg, "/path/to/server.private.json")
+	require.ErrorContains(t, err, "tailcat.models")
+
+	cfg.Tailcat = &config.TailcatConfig{}
+	err = configureTailcatListener(&cfg, "/path/to/server.private.json")
+	require.ErrorContains(t, err, "tailcat.models")
+
+	cfg.Tailcat.Models = []string{"model"}
+	require.NoError(t, configureTailcatListener(&cfg, "/path/to/server.private.json"))
+	assert.True(t, cfg.TailcatEnabled())
+}
+
+func TestConfigureTailcatListener_DisabledWithoutFlag(t *testing.T) {
+	cfg := config.Config{}
+	require.NoError(t, configureTailcatListener(&cfg, ""))
+	assert.False(t, cfg.TailcatEnabled())
+}
+
+func TestLoadTailcatListenerKey_InvalidFile(t *testing.T) {
+	_, err := loadTailcatListenerKey(filepath.Join(t.TempDir(), "missing.private.json"), true)
+	require.ErrorContains(t, err, "-listen-tailcat")
+}
+
+func TestRunValidate_ValidConfig(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yml")
+	require.NoError(t, os.WriteFile(configPath, []byte(`
+models:
+  model1:
+    cmd: server --port ${PORT}
+    proxy: http://localhost:8080
+`), 0644))
+
+	var buf strings.Builder
+	code := runValidate(configPath, "", &buf)
+
+	assert.Equal(t, 0, code)
+	assert.NotEmpty(t, buf.String())
+	assert.Contains(t, buf.String(), "config is valid")
+}
+
+func TestRunValidate_BrokenConfig(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yml")
+	require.NoError(t, os.WriteFile(configPath, []byte(`
+models:
+  model1:
+    cmd: server --port ${PORT} ${UNKNOWN_MACRO}
+    proxy: http://localhost:8080
+`), 0644))
+
+	var buf strings.Builder
+	code := runValidate(configPath, "", &buf)
+
+	assert.Equal(t, 1, code)
+	assert.NotEmpty(t, buf.String())
+	assert.Contains(t, buf.String(), "failed")
+}
+
+func TestRunValidate_ConfigDir(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.yml"), []byte(`
+models:
+  model1:
+    cmd: server --port ${PORT}
+    proxy: http://localhost:8080
+`), 0644))
+
+	var buf strings.Builder
+	code := runValidate("", dir, &buf)
+
+	assert.Equal(t, 0, code)
+	assert.NotEmpty(t, buf.String())
+	assert.Contains(t, buf.String(), "config is valid")
+}
+
+// TestRunValidate_Auth pins that -validate rejects a half-configured auth
+// (username without password and vice versa), as startup does, while a
+// complete pair keeps the usual one-line output.
+func TestRunValidate_Auth(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yml")
+	writeAuth := func(auth string) {
+		require.NoError(t, os.WriteFile(configPath, []byte(auth+`
+models:
+  model1:
+    cmd: server --port ${PORT}
+    proxy: http://localhost:8080
+`), 0644))
+	}
+
+	for _, tc := range []struct{ name, auth string }{
+		{"username without password", "auth:\n  username: admin\n"},
+		{"password without username", "auth:\n  password: hunter2\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeAuth(tc.auth)
+			var buf strings.Builder
+			assert.Equal(t, 1, runValidate(configPath, "", &buf))
+			assert.Contains(t, buf.String(), "config validation failed")
+			assert.Contains(t, buf.String(), "auth.username and auth.password must both be set")
+		})
+	}
+
+	writeAuth("auth:\n  username: admin\n  password: hunter2\n")
+	var buf strings.Builder
+	assert.Equal(t, 0, runValidate(configPath, "", &buf))
+	assert.Equal(t, "config is valid: 1 model(s), 0 peer(s)\n", buf.String())
+}
+
+func TestServeUnixHTTP_SocketLifecycle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses Unix filesystem socket semantics")
+	}
+	// t.TempDir includes the test name and can exceed the socket path limit on macOS.
+	dir, err := os.MkdirTemp("", "ls-")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "http.sock")
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	done := make(chan error, 1)
+	go func() { done <- serveUnixHTTP(srv, path, "", "") }()
+	t.Cleanup(func() { srv.Close() })
+
+	client := &http.Client{
+		Timeout: time.Second,
+		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", path)
+		}},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	require.Eventually(t, func() bool {
+		resp, err := client.Get("http://localhost/")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusNoContent
+	}, 5*time.Second, 10*time.Millisecond)
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+
+	require.Error(t, serveUnixHTTP(&http.Server{}, path, "", ""))
+	require.NoError(t, srv.Shutdown(t.Context()))
+	require.ErrorIs(t, <-done, http.ErrServerClosed)
+	assert.NoFileExists(t, path)
+
+	require.NoError(t, os.WriteFile(path, []byte("keep"), 0600))
+	require.Error(t, serveUnixHTTP(&http.Server{}, path, "", ""))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(data))
+	require.NoError(t, os.Remove(path))
+
+	for _, tc := range []struct{ name, cert, key string }{
+		{"missing files", "missing.crt", "missing.key"},
+		{"certificate only", "missing.crt", ""},
+		{"key only", "", "missing.key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &http.Server{}
+			// Bound the test if an incomplete TLS configuration starts an HTTP server.
+			timeout := time.AfterFunc(5*time.Second, func() { srv.Close() })
+			defer timeout.Stop()
+			var fileErr *os.PathError
+			require.ErrorAs(t, serveUnixHTTP(srv, path, tc.cert, tc.key), &fileErr)
+			assert.NoFileExists(t, path)
+		})
+	}
+}
+
+func TestServeUnixHTTP_RequiresAbsolutePath(t *testing.T) {
+	require.ErrorContains(t, serveUnixHTTP(&http.Server{}, "relative.sock", "", ""), "absolute")
+}
+
+func TestListenURL(t *testing.T) {
+	tests := []struct {
+		scheme, addr, want string
+	}{
+		{"http", ":8080", "http://localhost:8080"},
+		{"https", ":8443", "https://localhost:8443"},
+		{"http", "127.0.0.1:8080", "http://127.0.0.1:8080"},
+		{"http", "0.0.0.0:9292", "http://0.0.0.0:9292"},
+		{"http", "[::1]:8080", "http://[::1]:8080"},
+		{"http", "example.com", "http://example.com"},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, listenURL(tt.scheme, tt.addr), "addr %q", tt.addr)
+	}
+}

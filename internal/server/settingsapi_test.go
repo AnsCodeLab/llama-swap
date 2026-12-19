@@ -35,6 +35,59 @@ func bootstrappedConfig() config.Config {
 	return config.Config{Auth: config.AuthConfig{Username: "bootstrap-admin", Password: "bootstrap-pw"}}
 }
 
+func TestSettingsAPI_HubGet_ReportsConfiguredState(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		token      string
+		configured bool
+	}{
+		{"unset", "", false},
+		{"set", "hf_abc123", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSettingsTestServer(t, bootstrappedConfig())
+			s.cfg.HubToken = tc.token
+			w := httptest.NewRecorder()
+			s.handleSettingsHubGet(w, httptest.NewRequest(http.MethodGet, "/api/settings/hub", nil))
+			var body struct {
+				Configured bool `json:"configured"`
+			}
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
+			assert.Equal(t, tc.configured, body.Configured)
+		})
+	}
+}
+
+func TestSettingsAPI_HubSet_RoundTrip(t *testing.T) {
+	s := newSettingsTestServer(t, bootstrappedConfig())
+
+	w := httptest.NewRecorder()
+	s.handleSettingsHubSet(w, httptest.NewRequest(http.MethodPost, "/api/settings/hub",
+		strings.NewReader(`{"token":"hf_newtoken"}`)))
+	assert.Equal(t, http.StatusOK, w.Code)
+
+	raw, err := os.ReadFile(s.configPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), "hf_newtoken")
+
+	w2 := httptest.NewRecorder()
+	s.handleSettingsHubSet(w2, httptest.NewRequest(http.MethodPost, "/api/settings/hub",
+		strings.NewReader(`{"token":""}`)))
+	assert.Equal(t, http.StatusOK, w2.Code)
+
+	raw, err = os.ReadFile(s.configPath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "hubToken")
+}
+
+func TestSettingsAPI_HubSet_LockedWithoutBootstrap(t *testing.T) {
+	s := newSettingsTestServer(t, config.Config{})
+	w := httptest.NewRecorder()
+	s.handleSettingsHubSet(w, httptest.NewRequest(http.MethodPost, "/api/settings/hub",
+		strings.NewReader(`{"token":"hf_x"}`)))
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
 func TestSettingsAPI_AuthGet_Disabled(t *testing.T) {
 	s := newSettingsTestServer(t, config.Config{})
 	w := httptest.NewRecorder()

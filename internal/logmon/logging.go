@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/event"
@@ -107,6 +108,14 @@ type Monitor struct {
 
 	stdout io.Writer
 
+	// broadcastCh hands log data to a dedicated goroutine that owns the
+	// (backpressuring) event bus. Write performs a non-blocking send so that
+	// slow subscribers can never stall the upstream process's stdout drain.
+	broadcastCh   chan []byte
+	dropped       atomic.Uint64
+	closed        bool // guarded by bufferMu
+	broadcastDone chan struct{}
+
 	level      Level
 	prefix     string
 	timeFormat string
@@ -117,14 +126,18 @@ func New() *Monitor {
 }
 
 func NewWriter(stdout io.Writer) *Monitor {
-	return &Monitor{
-		eventbus:   event.NewDispatcherConfig(1000),
-		buffer:     nil,
-		stdout:     stdout,
-		level:      LevelInfo,
-		prefix:     "",
-		timeFormat: "",
+	m := &Monitor{
+		eventbus:      event.NewDispatcherConfig(1000),
+		buffer:        nil,
+		stdout:        stdout,
+		broadcastCh:   make(chan []byte, 1024),
+		broadcastDone: make(chan struct{}),
+		level:         LevelInfo,
+		prefix:        "",
+		timeFormat:    "",
 	}
+	go m.broadcastLoop()
+	return m
 }
 
 func (w *Monitor) Write(p []byte) (n int, err error) {
@@ -138,15 +151,29 @@ func (w *Monitor) Write(p []byte) (n int, err error) {
 	}
 
 	w.bufferMu.Lock()
+	if w.closed {
+		w.bufferMu.Unlock()
+		return n, nil
+	}
 	if w.buffer == nil {
 		w.buffer = newCircularBuffer(BufferSize)
 	}
 	w.buffer.Write(p)
-	w.bufferMu.Unlock()
 
 	bufferCopy := make([]byte, len(p))
 	copy(bufferCopy, p)
-	w.broadcast(bufferCopy)
+	select {
+	case w.broadcastCh <- bufferCopy:
+	default:
+		// Subscribers (e.g. the web UI log stream) can't keep up. Drop the
+		// live broadcast rather than block: for the upstream monitor Write
+		// runs on the process's stdout drain, so blocking here stalls
+		// llama.cpp itself (issue #875). GetHistory() still has the data for
+		// reconnecting clients, and the dropped bytes are reported in-stream
+		// below.
+		w.dropped.Add(uint64(len(p)))
+	}
+	w.bufferMu.Unlock()
 	return n, nil
 }
 
@@ -168,13 +195,46 @@ func (w *Monitor) Clear() {
 }
 
 func (w *Monitor) OnLogData(callback func(data []byte)) context.CancelFunc {
+	w.bufferMu.RLock()
+	defer w.bufferMu.RUnlock()
+	if w.closed {
+		return func() {}
+	}
 	return event.Subscribe(w.eventbus, func(e DataEvent) {
 		callback(e.Data)
 	})
 }
 
-func (w *Monitor) broadcast(msg []byte) {
-	event.Publish(w.eventbus, DataEvent{Data: msg})
+// Close stops live broadcasts and releases history and queued log data.
+// It is safe to call concurrently with Write, subscriptions and other Close
+// calls. Later writes still reach stdout, but are not retained or broadcast.
+func (w *Monitor) Close() error {
+	w.bufferMu.Lock()
+	if !w.closed {
+		w.closed = true
+		w.buffer = nil
+		// Unblock a Publish waiting on a slow subscriber before joining the loop.
+		w.eventbus.Close()
+		close(w.broadcastCh)
+	}
+	w.bufferMu.Unlock()
+	<-w.broadcastDone
+	return nil
+}
+
+// broadcastLoop is the only place that publishes to the (backpressuring)
+// event bus. If subscribers are slow it blocks here, never on Write. Before
+// delivering a message it flushes any pending dropped-byte count as an
+// in-stream marker so the UI shows where the gap is.
+func (w *Monitor) broadcastLoop() {
+	defer close(w.broadcastDone)
+	for msg := range w.broadcastCh {
+		if dropped := w.dropped.Swap(0); dropped > 0 {
+			notice := fmt.Appendf(nil, "\n— %d bytes dropped —\n", dropped)
+			event.Publish(w.eventbus, DataEvent{Data: notice})
+		}
+		event.Publish(w.eventbus, DataEvent{Data: msg})
+	}
 }
 
 func (w *Monitor) SetPrefix(prefix string) {

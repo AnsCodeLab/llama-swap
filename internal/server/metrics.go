@@ -5,7 +5,8 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,35 +15,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mostlygeek/llama-swap/internal/cache"
 	"github.com/mostlygeek/llama-swap/internal/event"
+	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
-	"github.com/mostlygeek/llama-swap/internal/ring"
-	"github.com/mostlygeek/llama-swap/internal/shared"
+	"github.com/mostlygeek/llama-swap/internal/server/usage"
+	"github.com/mostlygeek/llama-swap/internal/store"
+	"github.com/mostlygeek/llama-swap/internal/swaputil"
+	"github.com/mostlygeek/llama-swap/internal/tailcat"
 	"github.com/tidwall/gjson"
 )
 
-// TokenMetrics holds token usage and performance metrics.
-type TokenMetrics struct {
-	CachedTokens    int     `json:"cache_tokens"`
-	InputTokens     int     `json:"input_tokens"`
-	OutputTokens    int     `json:"output_tokens"`
-	PromptPerSecond float64 `json:"prompt_per_second"`
-	TokensPerSecond float64 `json:"tokens_per_second"`
-}
-
-// ActivityLogEntry represents parsed token statistics from llama-server logs.
-type ActivityLogEntry struct {
-	ID              int          `json:"id"`
-	Timestamp       time.Time    `json:"timestamp"`
-	Model           string       `json:"model"`
-	ReqPath         string       `json:"req_path"`
-	RespContentType string       `json:"resp_content_type"`
-	RespStatusCode  int          `json:"resp_status_code"`
-	Tokens          TokenMetrics `json:"tokens"`
-	DurationMs      int          `json:"duration_ms"`
-	HasCapture      bool         `json:"has_capture"`
-}
+type TokenMetrics = store.TokenMetrics
+type ActivityLogEntry = store.ActivityLogEntry
 
 // ActivityLogEvent carries a single activity log entry to event subscribers.
 type ActivityLogEvent struct {
@@ -50,48 +34,116 @@ type ActivityLogEvent struct {
 }
 
 func (e ActivityLogEvent) Type() uint32 {
-	return shared.ActivityLogEventID
+	return swaputil.ActivityLogEventID
 }
 
-// metricsMonitor parses upstream responses for token statistics, keeps a
-// bounded in-memory ring of recent activity, and (when captures are enabled)
-// stores zstd+CBOR-compressed request/response captures in a sized cache.
+// metricsMonitor parses upstream responses for token statistics, stores
+// activity in a store, and (when captures are enabled) stores
+// zstd+CBOR-compressed request/response captures in the store's capture
+// repository, bounded to maxCaptureBytes in total.
+//
+// Captures are written on the request path, but pruning them back under
+// maxCaptureBytes runs on a background goroutine so a request never waits for
+// old captures to be deleted. The total can briefly exceed maxCaptureBytes
+// while a prune is pending.
 type metricsMonitor struct {
-	mu      sync.RWMutex
-	metrics ring.Buffer[ActivityLogEntry]
-	nextID  int
-	logger  *logmon.Monitor
+	store           store.Store
+	maxMetrics      int
+	logger          *logmon.Monitor
+	enableCaptures  bool
+	maxCaptureBytes int64
 
-	enableCaptures bool
-	captureCache   *cache.Cache // zstd-compressed CBOR of ReqRespCapture
+	// pruneCh wakes the prune goroutine. It holds one pending request, so
+	// many captures written while a prune runs cause one more prune, not
+	// one each. Nil when captures are disabled.
+	pruneCh   chan struct{}
+	pruneStop context.CancelFunc
+	pruneDone chan struct{}
+	closeOnce sync.Once
 }
 
-// newMetricsMonitor creates a metricsMonitor retaining up to maxMetrics entries.
-// captureBufferMB is the capture buffer size in megabytes; 0 disables captures.
-func newMetricsMonitor(logger *logmon.Monitor, maxMetrics int, captureBufferMB int) *metricsMonitor {
+// capturePruneTimeout bounds one background prune. A prune after
+// captureBuffer is lowered can delete a lot; one that times out is resumed
+// by the next capture.
+const capturePruneTimeout = 5 * time.Minute
+
+func newMetricsMonitor(logger *logmon.Monitor, maxMetrics int, captureBufferMB int, st store.Store) *metricsMonitor {
 	if maxMetrics <= 0 {
 		maxMetrics = 1000
 	}
 	mm := &metricsMonitor{
 		logger:         logger,
-		metrics:        ring.NewBuffer[ActivityLogEntry](maxMetrics),
+		store:          st,
+		maxMetrics:     maxMetrics,
 		enableCaptures: captureBufferMB > 0,
 	}
 	if captureBufferMB > 0 {
-		mm.captureCache = cache.New(captureBufferMB * 1024 * 1024)
+		mm.maxCaptureBytes = int64(captureBufferMB) * 1024 * 1024
+		mm.startCapturePruner()
+		// The store outlives a config reload, so apply a lowered
+		// captureBuffer now rather than on the next capture.
+		mm.requestCapturePrune()
 	}
 	return mm
 }
 
-// queueMetrics adds a metric to the ring and returns its assigned ID.
-func (mp *metricsMonitor) queueMetrics(metric ActivityLogEntry) int {
-	mp.mu.Lock()
-	defer mp.mu.Unlock()
+// startCapturePruner starts the goroutine that prunes captures. Close stops
+// it.
+func (mp *metricsMonitor) startCapturePruner() {
+	ctx, cancel := context.WithCancel(context.Background())
+	mp.pruneCh = make(chan struct{}, 1)
+	mp.pruneStop = cancel
+	mp.pruneDone = make(chan struct{})
+	go func() {
+		defer close(mp.pruneDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-mp.pruneCh:
+				mp.pruneCaptures(ctx)
+			}
+		}
+	}()
+}
 
-	metric.ID = mp.nextID
-	mp.nextID++
-	mp.metrics.Push(metric)
-	return metric.ID
+// requestCapturePrune asks the prune goroutine to bring captures back under
+// maxCaptureBytes. It never blocks: if a request is already pending, this one
+// is folded into it.
+func (mp *metricsMonitor) requestCapturePrune() {
+	select {
+	case mp.pruneCh <- struct{}{}:
+	default:
+	}
+}
+
+func (mp *metricsMonitor) pruneCaptures(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, capturePruneTimeout)
+	defer cancel()
+	if err := mp.store.Captures().Prune(ctx, mp.maxCaptureBytes); err != nil && !errors.Is(err, context.Canceled) {
+		mp.warnf("failed to prune captures: %v", err)
+	}
+}
+
+// queueMetrics persists a metric and returns the store-assigned row. It
+// deliberately does not take the request context: record runs after the
+// handler returns, and an aborted request (canceled context) must still be
+// recorded — that is exactly when the error entry matters.
+func (mp *metricsMonitor) queueMetrics(metric ActivityLogEntry) (ActivityLogEntry, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stored, err := mp.store.Activity().Insert(ctx, metric)
+	if err != nil {
+		mp.warnf("failed to persist activity metric: %v", err)
+		return ActivityLogEntry{}, false
+	}
+	if mp.store.IsInMemory() {
+		if err := mp.store.Activity().Prune(ctx, mp.maxMetrics); err != nil {
+			mp.warnf("failed to prune activity metrics: %v", err)
+		}
+	}
+	return stored, true
 }
 
 // emitMetric publishes an ActivityLogEvent for the given metric.
@@ -99,50 +151,185 @@ func (mp *metricsMonitor) emitMetric(metric ActivityLogEntry) {
 	event.Emit(ActivityLogEvent{Metrics: metric})
 }
 
-// getMetrics returns a copy of the current metrics.
-func (mp *metricsMonitor) getMetrics() []ActivityLogEntry {
-	mp.mu.RLock()
-	defer mp.mu.RUnlock()
-
-	result := mp.metrics.Slice()
-	if result == nil {
-		return []ActivityLogEntry{}
-	}
-	if mp.captureCache != nil {
-		for i := range result {
-			result[i].HasCapture = mp.captureCache.Has(result[i].ID)
+// overlayCaptureState sets HasCapture on entries whose capture is still in
+// the capture repository. Stored captures are hidden while captures are
+// disabled.
+func (mp *metricsMonitor) overlayCaptureState(entries []ActivityLogEntry) {
+	var found map[string]bool
+	if mp.enableCaptures {
+		ids := make([]string, 0, len(entries))
+		for i := range entries {
+			if entries[i].CaptureID != "" {
+				ids = append(ids, entries[i].CaptureID)
+			}
+		}
+		if len(ids) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var err error
+			if found, err = mp.store.Captures().Has(ctx, ids); err != nil {
+				mp.warnf("failed to look up captures: %v", err)
+			}
 		}
 	}
-	return result
+	for i := range entries {
+		entries[i].HasCapture = entries[i].CaptureID != "" && found[entries[i].CaptureID]
+	}
 }
 
-// getMetricsJSON returns the current metrics as a JSON array.
-func (mp *metricsMonitor) getMetricsJSON() ([]byte, error) {
-	return json.Marshal(mp.getMetrics())
+// newCaptureID returns a capture ID for an activity row recorded at t that
+// will get a capture, or "" when captures are disabled. The ID is recorded on
+// the row before the capture is written; if writing fails or the capture is
+// pruned later, the row simply has no capture.
+func (mp *metricsMonitor) newCaptureID(t time.Time) string {
+	if !mp.enableCaptures {
+		return ""
+	}
+	return store.NewCaptureID(t)
+}
+
+func (mp *metricsMonitor) warnf(format string, args ...any) {
+	if mp.logger != nil {
+		mp.logger.Warnf(format, args...)
+	}
+}
+
+func (mp *metricsMonitor) debugf(format string, args ...any) {
+	if mp.logger != nil {
+		mp.logger.Debugf(format, args...)
+	}
+}
+
+// Close stops the capture prune goroutine, cancelling a prune in progress,
+// and waits for it to exit so the store can be closed after it. It is safe to
+// call more than once.
+func (mp *metricsMonitor) Close() error {
+	mp.closeOnce.Do(func() {
+		if mp.pruneStop != nil {
+			mp.pruneStop()
+			<-mp.pruneDone
+		}
+	})
+	return nil
+}
+
+// activitySource returns connection metadata for activity records. It
+// prefers Tailcat's authenticated source, then falls back to the
+// X-Forwarded-For/X-Real-IP headers (prefixed with "xff:" since a proxy
+// header is client-supplied and can be spoofed), and finally the raw
+// connection address.
+func activitySource(r *http.Request) string {
+	if source, ok := tailcat.SourceFromContext(r.Context()); ok {
+		return source
+	}
+	if ip, ok := forwardedIP(r); ok {
+		return "xff:" + ip
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return "ip:" + host
 }
 
 // record parses a completed response body and stores/emits an activity entry.
-// When captures are enabled, a zstd+CBOR capture is stored for successful
-// requests, with cf controlling which request/response parts are retained.
-// reqBody and reqHeaders are the request data buffered before dispatch.
-func (mp *metricsMonitor) record(modelID string, r *http.Request, recorder *responseBodyCopier, cf captureFields, reqBody []byte, reqHeaders map[string]string) {
+// Successful requests store a zstd+CBOR capture (when enabled) with cf
+// controlling which parts are retained. Failed (non-200) requests capture the
+// request only and set ErrorMsg to a description of the failure, so the error
+// can be inspected without storing unreadable raw response bytes. reqBody and
+// reqHeaders are the request data buffered before dispatch. task is the kind
+// of inference, from the metered route table.
+// newEntry starts the activity row for a finished request: what was asked,
+// who asked, where it was routed, and the request's metadata. It also returns
+// the upstream the router detected.
+func (mp *metricsMonitor) newEntry(modelID string, task hint.Task, r *http.Request, recorder *responseBodyCopier) (ActivityLogEntry, hint.Upstream) {
 	tm := ActivityLogEntry{
 		Timestamp:       time.Now(),
 		Model:           modelID,
+		Task:            string(task),
 		ReqPath:         r.URL.Path,
 		RespContentType: recorder.Header().Get("Content-Type"),
 		RespStatusCode:  recorder.Status(),
 		DurationMs:      int(time.Since(recorder.StartTime()).Milliseconds()),
+		Tokens:          TokenMetrics{ReasoningTokens: -1, PromptMs: -1, DecodeMs: -1, QueueMs: -1, CacheRestoreMs: -1},
+	}
+	tm.Src = activitySource(r)
+
+	// The router or peer proxy fills the hint while dispatching; it says
+	// where the request went and which extractor understands the response.
+	upstream := hint.Unknown
+	if h := hint.From(r.Context()); h != nil {
+		tm.Route = string(h.Route)
+		tm.PeerID = h.PeerID
+		upstream = h.Upstream
 	}
 
+	if ctxData, ok := swaputil.ReadContext(r.Context()); ok && len(ctxData.Metadata) > 0 {
+		tm.Metadata = make(map[string]string, len(ctxData.Metadata))
+		for k, v := range ctxData.Metadata {
+			tm.Metadata[k] = v
+		}
+	}
+	if selectorID := selectorFromContext(r.Context()); selectorID != "" {
+		if tm.Metadata == nil {
+			tm.Metadata = make(map[string]string)
+		}
+		tm.Metadata["selector"] = selectorID
+	}
+	return tm, upstream
+}
+
+// recordRealtime files one row for a finished /v1/realtime websocket. Its
+// duration is the whole session, and its tokens and metadata are the
+// session's tallies. No capture is kept: the traffic is mostly audio.
+func (mp *metricsMonitor) recordRealtime(modelID string, task hint.Task, r *http.Request, recorder *responseBodyCopier) {
+	tm, _ := mp.newEntry(modelID, task, r, recorder)
+	recorder.realtime.fill(&tm)
+	stored, ok := mp.queueMetrics(tm)
+	if !ok {
+		return
+	}
+	mp.emitMetric(stored)
+}
+
+func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request, recorder *responseBodyCopier, cf captureFields, reqBody []byte, reqHeaders map[string]string) {
+	tm, upstream := mp.newEntry(modelID, task, r, recorder)
+
 	queueAndEmit := func() {
-		tm.ID = mp.queueMetrics(tm)
+		stored, ok := mp.queueMetrics(tm)
+		if !ok {
+			return
+		}
+		tm = stored
 		mp.emitMetric(tm)
+	}
+
+	// A client that hangs up is normal traffic, not a server fault: record the
+	// entry so the abort is visible, but at debug level and without the
+	// synthesized upstream error message the failure path below would attach.
+	// No capture is stored — there is no response to inspect, and a client
+	// retrying in a loop would otherwise flood the capture store. See #1029.
+	if recorder.Status() == swaputil.StatusClientClosedRequest {
+		mp.debugf("metrics: client disconnected before response, path=%s", r.URL.Path)
+		tm.ErrorMsg = "client disconnected before response"
+		queueAndEmit()
+		return
 	}
 
 	if recorder.Status() != http.StatusOK {
 		mp.logger.Warnf("non-200 response, recording partial metrics: status=%d, path=%s", recorder.Status(), r.URL.Path)
-		queueAndEmit()
+		decoded, decErr := mp.decodeResponseBody(recorder, r.URL.Path)
+		tm.ErrorMsg = failedErrorMessage(recorder.Status(), decoded, decErr)
+		tm.CaptureID = mp.newCaptureID(tm.Timestamp)
+		stored, ok := mp.queueMetrics(tm)
+		if !ok {
+			return
+		}
+		tm = stored
+		// Capture the request only; the failure is surfaced via ErrorMsg
+		// rather than storing the (possibly undisplayable) response body.
+		tm.HasCapture = mp.storeCapture(tm, r, recorder, cf&^captureRespBody, reqBody, reqHeaders, nil)
+		mp.emitMetric(tm)
 		return
 	}
 
@@ -157,213 +344,124 @@ func (mp *metricsMonitor) record(modelID string, r *http.Request, recorder *resp
 		decoded, err := decompressBody(body, encoding)
 		if err != nil {
 			mp.logger.Warnf("metrics: decompression failed: %v, path=%s, recording minimal metrics", err, r.URL.Path)
+			tm.ErrorMsg = fmt.Sprintf("response decompression failed: %v", err)
 			queueAndEmit()
 			return
 		}
 		body = decoded
 	}
 
-	if strings.Contains(recorder.Header().Get("Content-Type"), "text/event-stream") {
-		if parsed, err := processStreamingResponse(modelID, recorder.StartTime(), body); err != nil {
-			mp.logger.Warnf("error processing streaming response: %v, path=%s, recording minimal metrics", err, r.URL.Path)
-		} else {
-			tm.Tokens = parsed.Tokens
-			tm.DurationMs = parsed.DurationMs
-		}
-	} else if gjson.ValidBytes(body) {
-		parsed := gjson.ParseBytes(body)
-		usage := parsed.Get("usage")
-		timings := parsed.Get("timings")
-
-		// /infill responses are arrays; timings live in the last element (#463).
-		if strings.HasPrefix(r.URL.Path, "/infill") {
-			if arr := parsed.Array(); len(arr) > 0 {
-				timings = arr[len(arr)-1].Get("timings")
-			}
-		}
-
-		if usage.Exists() || timings.Exists() {
-			if parsedMetrics, err := parseMetrics(modelID, recorder.StartTime(), usage, timings); err != nil {
-				mp.logger.Warnf("error parsing metrics: %v, path=%s, recording minimal metrics", err, r.URL.Path)
-			} else {
-				tm.Tokens = parsedMetrics.Tokens
-				tm.DurationMs = parsedMetrics.DurationMs
-			}
-		}
-	} else {
-		mp.logger.Warnf("metrics: invalid JSON in response body path=%s, recording minimal metrics", r.URL.Path)
+	if u, err := usage.Extract(upstream, r.URL.Path, recorder.Header().Get("Content-Type"), body, recorder.StartTime()); err != nil {
+		mp.logger.Warnf("metrics: %v, path=%s, recording minimal metrics", err, r.URL.Path)
+	} else if u.Found {
+		tm.Tokens = u.Tokens
+		tm.DurationMs = u.DurationMs
 	}
 
-	tm.ID = mp.queueMetrics(tm)
-	if mp.enableCaptures {
-		capture := ReqRespCapture{
-			ID:         tm.ID,
-			ReqPath:    r.URL.Path,
-			ReqHeaders: reqHeaders,
-		}
-		if cf&captureReqBody != 0 {
-			capture.ReqBody = reqBody
-		}
-		if cf&captureRespHeaders != 0 {
-			capture.RespHeaders = headerMap(recorder.Header())
-			redactHeaders(capture.RespHeaders)
-			delete(capture.RespHeaders, "Content-Encoding")
-		}
-		if cf&captureRespBody != 0 {
-			capture.RespBody = body
-		}
-		if mp.addCapture(capture) {
-			tm.HasCapture = true
-		}
+	tm.CaptureID = mp.newCaptureID(tm.Timestamp)
+	stored, ok := mp.queueMetrics(tm)
+	if !ok {
+		return
 	}
+	tm = stored
+	tm.HasCapture = mp.storeCapture(tm, r, recorder, cf, reqBody, reqHeaders, body)
 	mp.emitMetric(tm)
 }
 
-// usagePaths lists the JSON paths where a per-event usage object can live.
-var usagePaths = []string{"usage", "response.usage", "message.usage"}
-
-// extractUsageTokens reads input/output/cached token counts from a usage
-// gjson.Result, handling the field-name differences across endpoints.
-func extractUsageTokens(usage gjson.Result) (input, output, cached int64, ok bool) {
-	cached = -1
-	if !usage.Exists() {
-		return
+// storeCapture assembles a ReqRespCapture for the stored activity row tm,
+// honoring the captureFields mask, and stores it under tm.CaptureID when one
+// was assigned. body is the response body to
+// capture (already decompressed by the caller); pass nil to omit it. Returns
+// true if a capture was stored. A request canSkipCaptures allows is never stored.
+func (mp *metricsMonitor) storeCapture(tm ActivityLogEntry, r *http.Request, recorder *responseBodyCopier, cf captureFields, reqBody []byte, reqHeaders map[string]string, body []byte) bool {
+	if !mp.enableCaptures || tm.CaptureID == "" {
+		return false
 	}
-
-	if v := usage.Get("prompt_tokens"); v.Exists() {
-		input = v.Int()
-		ok = true
-	} else if v := usage.Get("input_tokens"); v.Exists() {
-		input = v.Int()
-		ok = true
+	if canSkipCaptures(r) {
+		mp.debugf("metrics: not storing capture, skipCapture granted or no-capture header flag sent, id=%d path=%s", tm.ID, r.URL.Path)
+		return false
 	}
-
-	if v := usage.Get("completion_tokens"); v.Exists() {
-		output = v.Int()
-		ok = true
-	} else if v := usage.Get("output_tokens"); v.Exists() {
-		output = v.Int()
-		ok = true
+	capture := ReqRespCapture{
+		ID:         tm.ID,
+		ReqPath:    r.URL.Path,
+		ReqHeaders: reqHeaders,
 	}
-
-	if v := usage.Get("cache_read_input_tokens"); v.Exists() {
-		cached = v.Int()
-		ok = true
-	} else if v := usage.Get("input_tokens_details.cached_tokens"); v.Exists() {
-		cached = v.Int()
-		ok = true
-	} else if v := usage.Get("prompt_tokens_details.cached_tokens"); v.Exists() {
-		cached = v.Int()
-		ok = true
+	if cf&captureReqBody != 0 {
+		capture.ReqBody = reqBody
 	}
-	return
+	if cf&captureRespHeaders != 0 {
+		capture.RespHeaders = headerMap(recorder.Header())
+		redactHeaders(capture.RespHeaders)
+		delete(capture.RespHeaders, "Content-Encoding")
+	}
+	if cf&captureRespBody != 0 {
+		capture.RespBody = body
+	}
+	return mp.addCapture(tm.CaptureID, capture)
 }
 
-func processStreamingResponse(modelID string, start time.Time, body []byte) (ActivityLogEntry, error) {
-	var (
-		inputTokens, outputTokens int64
-		cachedTokens              int64 = -1
-		hasAny                    bool
-		timings                   gjson.Result
-	)
-
-	prefix := []byte("data:")
-	for offset := 0; offset < len(body); {
-		nl := bytes.IndexByte(body[offset:], '\n')
-		var line []byte
-		if nl == -1 {
-			line = body[offset:]
-			offset = len(body)
-		} else {
-			line = body[offset : offset+nl]
-			offset += nl + 1
-		}
-
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 || !bytes.HasPrefix(line, prefix) {
-			continue
-		}
-		data := bytes.TrimSpace(line[len(prefix):])
-		if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
-			continue
-		}
-		if !gjson.ValidBytes(data) {
-			continue
-		}
-		parsed := gjson.ParseBytes(data)
-
-		for _, path := range usagePaths {
-			u := parsed.Get(path)
-			if !u.Exists() {
-				continue
-			}
-			i, o, c, ok := extractUsageTokens(u)
-			if !ok {
-				continue
-			}
-			hasAny = true
-			if i > 0 {
-				inputTokens = i
-			}
-			if o > 0 {
-				outputTokens = o
-			}
-			if c >= 0 {
-				cachedTokens = c
-			}
-		}
-		if t := parsed.Get("timings"); t.Exists() {
-			timings = t
-			hasAny = true
-		}
+// decodeResponseBody returns the buffered response body, decompressing it when
+// the upstream set a Content-Encoding we recognize. On decompression failure it
+// logs a warning and returns an error so the caller can record a description
+// (via ErrorMsg) instead of storing unreadable raw bytes.
+func (mp *metricsMonitor) decodeResponseBody(recorder *responseBodyCopier, path string) ([]byte, error) {
+	body := recorder.body.Bytes()
+	if len(body) == 0 {
+		return nil, nil
 	}
-
-	if !hasAny {
-		return ActivityLogEntry{}, fmt.Errorf("no valid JSON data found in stream")
+	encoding := recorder.Header().Get("Content-Encoding")
+	if encoding == "" {
+		return body, nil
 	}
-
-	return buildMetrics(modelID, start, inputTokens, outputTokens, cachedTokens, timings), nil
+	decoded, err := decompressBody(body, encoding)
+	if err != nil {
+		mp.logger.Warnf("metrics: response decompression failed: %v, path=%s", err, path)
+		return nil, err
+	}
+	return decoded, nil
 }
 
-func parseMetrics(modelID string, start time.Time, usage, timings gjson.Result) (ActivityLogEntry, error) {
-	input, output, cached, _ := extractUsageTokens(usage)
-	return buildMetrics(modelID, start, input, output, cached, timings), nil
+// errorMessagePaths lists JSON paths where a human-readable error message can
+// live across OpenAI- and llama.cpp-style error responses.
+var errorMessagePaths = []string{"error.message", "error", "message", "detail"}
+
+// extractErrorMessage pulls a human-readable error string from a JSON error
+// response. Returns "" if no message is found or the body is not valid JSON.
+func extractErrorMessage(body []byte) string {
+	if !gjson.ValidBytes(body) {
+		return ""
+	}
+	parsed := gjson.ParseBytes(body)
+	for _, path := range errorMessagePaths {
+		v := parsed.Get(path)
+		if v.Exists() && v.Type == gjson.String {
+			if s := strings.TrimSpace(v.String()); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
-// buildMetrics composes an ActivityLogEntry from accumulated token counts and
-// optional llama-server timings (which override input/output and provide rates).
-func buildMetrics(modelID string, start time.Time, inputTokens, outputTokens, cachedTokens int64, timings gjson.Result) ActivityLogEntry {
-	wallDurationMs := int(time.Since(start).Milliseconds())
-	durationMs := wallDurationMs
-	tokensPerSecond := -1.0
-	promptPerSecond := -1.0
-
-	if timings.Exists() {
-		inputTokens = timings.Get("prompt_n").Int()
-		outputTokens = timings.Get("predicted_n").Int()
-		promptPerSecond = timings.Get("prompt_per_second").Float()
-		tokensPerSecond = timings.Get("predicted_per_second").Float()
-		timingsDurationMs := int(timings.Get("prompt_ms").Float() + timings.Get("predicted_ms").Float())
-		if timingsDurationMs > durationMs {
-			durationMs = timingsDurationMs
-		}
-		if cachedValue := timings.Get("cache_n"); cachedValue.Exists() {
-			cachedTokens = cachedValue.Int()
-		}
+// failedErrorMessage builds a human-readable description for a non-200 response.
+// It prefers an error message parsed from the (decompressed) body and falls back
+// to the HTTP status text. A non-nil decErr indicates the body could not be
+// decoded, in which case the decode error is described instead.
+func failedErrorMessage(status int, body []byte, decErr error) string {
+	const maxLen = 500
+	if decErr != nil {
+		return fmt.Sprintf("response decode failed: %v", decErr)
 	}
-
-	return ActivityLogEntry{
-		Timestamp: time.Now(),
-		Model:     modelID,
-		Tokens: TokenMetrics{
-			CachedTokens:    int(cachedTokens),
-			InputTokens:     int(inputTokens),
-			OutputTokens:    int(outputTokens),
-			PromptPerSecond: promptPerSecond,
-			TokensPerSecond: tokensPerSecond,
-		},
-		DurationMs: durationMs,
+	if msg := extractErrorMessage(body); msg != "" {
+		if len(msg) > maxLen {
+			msg = msg[:maxLen] + "..."
+		}
+		return msg
 	}
+	if text := http.StatusText(status); text != "" {
+		return fmt.Sprintf("%d %s", status, text)
+	}
+	return fmt.Sprintf("HTTP %d", status)
 }
 
 // decompressBody decompresses the body based on the Content-Encoding header.
@@ -412,6 +510,10 @@ type responseBodyCopier struct {
 	status      int
 	wroteHeader bool
 	start       time.Time
+
+	// realtime, when set, taps the connection Hijack hands out so a
+	// /v1/realtime websocket can be tallied. See realtime.go.
+	realtime *realtimeSession
 }
 
 func newBodyCopier(w http.ResponseWriter) *responseBodyCopier {
@@ -439,6 +541,12 @@ func (w *responseBodyCopier) Write(b []byte) (int, error) {
 }
 
 func (w *responseBodyCopier) WriteHeader(statusCode int) {
+	// Forward 1xx interim responses (e.g. 100 Continue) without treating them
+	// as the final status.
+	if swaputil.IsInformationalStatus(statusCode) {
+		w.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
 	if w.wroteHeader {
 		return
 	}
@@ -447,18 +555,50 @@ func (w *responseBodyCopier) WriteHeader(statusCode int) {
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
+// MarkStatus records code for metrics without writing to the client, and
+// forwards to the wrapped writer so the access-log recorder agrees.
+func (w *responseBodyCopier) MarkStatus(code int) {
+	w.status = code
+	if marker, ok := w.ResponseWriter.(swaputil.StatusMarker); ok {
+		marker.MarkStatus(code)
+	}
+}
+
+// WroteHeader reports whether a response status reached the client.
+func (w *responseBodyCopier) WroteHeader() bool { return w.wroteHeader }
+
 // Flush forwards to the underlying writer so streaming responses still flush.
 func (w *responseBodyCopier) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+	f, ok := w.ResponseWriter.(http.Flusher)
+	if !ok {
+		return
 	}
+	// Flushing commits the implicit 200, so the response has started even if
+	// nothing wrote a header. Recorded here for the same reason as in
+	// statusRecorder: the client-closed sentinel must not overwrite it.
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	f.Flush()
 }
 
 // Hijack forwards to the underlying writer so httputil.ReverseProxy can take
 // over the connection for websocket upgrades.
 func (w *responseBodyCopier) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return hj.Hijack()
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			return conn, brw, err
+		}
+		// ReverseProxy hijacks only once the upstream has agreed to switch
+		// protocols, and writes that 101 straight to the connection rather
+		// than through WriteHeader, so note it here.
+		w.status = http.StatusSwitchingProtocols
+		w.wroteHeader = true
+		if w.realtime != nil {
+			conn = &realtimeConn{Conn: conn, session: w.realtime}
+		}
+		return conn, brw, nil
 	}
 	return nil, nil, fmt.Errorf("underlying ResponseWriter does not support hijacking")
 }

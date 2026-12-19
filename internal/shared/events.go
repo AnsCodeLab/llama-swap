@@ -51,7 +51,9 @@ func (e InFlightRequestsEvent) Type() uint32 {
 	return InFlightRequestsEventID
 }
 
-const DownloadStatusEventID = 0x08
+// DownloadStatusEventID is 0x0E: upstream owns 0x01-0x0D (see
+// internal/swaputil/events.go) and the bus panics on duplicate IDs.
+const DownloadStatusEventID = 0x0E
 
 // DownloadInfo is the status of one hub download job (may span multiple
 // files for multi-part GGUFs). JSON tags match the UI's DownloadInfo type.

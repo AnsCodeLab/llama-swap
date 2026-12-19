@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -42,6 +44,83 @@ groups:
 	assert.Contains(t, err.Error(), "model member model2 is used in multiple groups:")
 }
 
+func TestConfig_GroupMemberIsNotAlias(t *testing.T) {
+	models := `
+models:
+  model1:
+    cmd: path/to/cmd --arg1 one
+    proxy: "http://localhost:8080"
+    aliases:
+      - m1
+  model2:
+    cmd: path/to/cmd --arg1 one
+    proxy: "http://localhost:8081"
+`
+	tests := map[string]string{
+		"top-level groups": `
+groups:
+  group1:
+    swap: false
+    exclusive: false
+    members: ["m1"]
+`,
+		"routing groups": `
+routing:
+  router:
+    use: group
+    settings:
+      groups:
+        group1:
+          swap: false
+          exclusive: false
+          members: ["m1"]
+`,
+	}
+	for name, groups := range tests {
+		t.Run(name, func(t *testing.T) {
+			// groups are keyed by model ID: an alias member would leave model1
+			// in the default group and group1's settings would never apply
+			_, err := LoadConfigFromReader(strings.NewReader(models + groups))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "model member m1 in group group1 is an alias of model1")
+		})
+	}
+}
+
+func TestConfig_GroupMemberIsDefined(t *testing.T) {
+	models := `
+models:
+  model1:
+    cmd: path/to/cmd --arg1 one
+    proxy: "http://localhost:8080"
+`
+	tests := map[string]string{
+		"top-level groups": `
+groups:
+  group1:
+    members: ["model1", "modle1"]
+`,
+		"routing groups": `
+routing:
+  router:
+    use: group
+    settings:
+      groups:
+        group1:
+          members: ["model1", "modle1"]
+`,
+	}
+	for name, groups := range tests {
+		t.Run(name, func(t *testing.T) {
+			// the group router creates a process for every member and stops
+			// with "no model config" at startup, so -validate must catch it
+			_, err := LoadConfigFromReader(strings.NewReader(models + groups))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "model member modle1 in group group1 is not a defined model")
+		})
+	}
+}
+
 func TestConfig_ModelAliasesAreUnique(t *testing.T) {
 	content := `
 models:
@@ -64,6 +143,141 @@ models:
 	// this is a contains because it could be `model1` or `model2` depending on the order
 	// go decided on the order of the map
 	assert.Contains(t, err.Error(), "duplicate alias m1 found in model: model")
+}
+
+func TestConfig_ModelAliasMustDifferFromID(t *testing.T) {
+	_, err := LoadConfigFromReader(strings.NewReader(`
+models:
+  self-alias-demo:
+    proxy: "http://127.0.0.1:9999"
+    aliases: [self-alias-demo]
+`))
+	require.EqualError(t, err, "model self-alias-demo alias must not equal its own model ID")
+}
+
+func TestConfig_ModelAliasConflictsWithAnotherModelID(t *testing.T) {
+	_, err := LoadConfigFromReader(strings.NewReader(`
+models:
+  local-chat:
+    proxy: "http://127.0.0.1:8080"
+    aliases: [chat]
+  chat:
+    proxy: "http://127.0.0.1:8081"
+`))
+	require.EqualError(t, err, `model local-chat alias "chat" conflicts with an existing model ID`)
+}
+
+func TestConfig_StorePath(t *testing.T) {
+	t.Run("path accepted in writable directory", func(t *testing.T) {
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "llama-swap.db")
+		cfg, err := LoadConfigFromReader(strings.NewReader(`
+store:
+  path: ` + storePath + `
+`))
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Store)
+		assert.Equal(t, storePath, cfg.Store.Path)
+	})
+
+	t.Run("existing writable file accepted", func(t *testing.T) {
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "llama-swap.db")
+		require.NoError(t, os.WriteFile(storePath, []byte("{}"), 0644))
+
+		cfg, err := LoadConfigFromReader(strings.NewReader(`
+store:
+  path: ` + storePath + `
+`))
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Store)
+		assert.Equal(t, storePath, cfg.Store.Path)
+	})
+
+	t.Run("non-existent directory rejected", func(t *testing.T) {
+		_, err := LoadConfigFromReader(strings.NewReader(`
+store:
+  path: /no/such/dir/llama-swap.db
+`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not writable")
+	})
+
+	t.Run("empty path rejected", func(t *testing.T) {
+		_, err := LoadConfigFromReader(strings.NewReader(`
+store:
+  path: ""
+`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "store.path must not be empty")
+	})
+}
+
+func TestConfig_StorePersistCaptures(t *testing.T) {
+	t.Run("captures file derived from store.path", func(t *testing.T) {
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "metrics.db")
+		cfg, err := LoadConfigFromReader(strings.NewReader(`
+store:
+  path: ` + storePath + `
+  persistCaptures: true
+`))
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Store)
+		assert.True(t, cfg.Store.PersistCaptures)
+		assert.Equal(t, filepath.Join(dir, "metrics_captures.db"), cfg.Store.CapturesPath())
+	})
+
+	t.Run("in memory when not set", func(t *testing.T) {
+		cfg, err := LoadConfigFromReader(strings.NewReader(`
+store:
+  path: ` + filepath.Join(t.TempDir(), "metrics.db") + `
+`))
+		require.NoError(t, err)
+		assert.Empty(t, cfg.Store.CapturesPath())
+	})
+
+	t.Run("requires store.path", func(t *testing.T) {
+		_, err := LoadConfigFromReader(strings.NewReader(`
+store:
+  persistCaptures: true
+`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "store.path must not be empty")
+	})
+
+	t.Run("captures path must be a file", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "metrics_captures.db"), 0o755))
+		_, err := LoadConfigFromReader(strings.NewReader(`
+store:
+  path: ` + filepath.Join(dir, "metrics.db") + `
+  persistCaptures: true
+`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "store.persistCaptures:")
+		assert.Contains(t, err.Error(), "is a directory")
+	})
+}
+
+func TestConfig_StoreCapturesPath(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/path/to/metrics.db", "/path/to/metrics_captures.db"},
+		{"/path/to/metrics", "/path/to/metrics_captures"},
+		{"/path/to/llama.swap.sqlite", "/path/to/llama.swap_captures.sqlite"},
+		{"/path.d/metrics", "/path.d/metrics_captures"},
+		{"metrics.db", "metrics_captures.db"},
+		{"  /path/to/metrics.db  ", "/path/to/metrics_captures.db"},
+	} {
+		st := &Store{Path: tc.path, PersistCaptures: true}
+		assert.Equal(t, tc.want, st.CapturesPath(), tc.path)
+	}
+
+	assert.Empty(t, (&Store{Path: "/path/to/metrics.db"}).CapturesPath(), "not persisted")
+	assert.Empty(t, (*Store)(nil).CapturesPath(), "no store section")
 }
 
 func TestConfig_FindConfig(t *testing.T) {
@@ -248,6 +462,14 @@ macros:
   MODEL_ID: model1
 `,
 			expectedError: "macro name 'MODEL_ID' is reserved",
+		},
+		{
+			name: "global macro named PID",
+			config: `
+macros:
+  PID: 1234
+`,
+			expectedError: "macro name 'PID' is reserved",
 		},
 		{
 			name: "model macro named PORT",
@@ -777,22 +999,27 @@ func TestConfig_APIKeys_Invalid(t *testing.T) {
 		{
 			name:        "blank spaces only",
 			content:     `apiKeys: ["   "]`,
-			expectedErr: "api key cannot contain spaces: `   `",
+			expectedErr: "apiKeys[0]: api key cannot contain spaces",
 		},
 		{
 			name:        "contains leading space",
 			content:     `apiKeys: [" key123"]`,
-			expectedErr: "api key cannot contain spaces: ` key123`",
+			expectedErr: "apiKeys[0]: api key cannot contain spaces",
 		},
 		{
 			name:        "contains trailing space",
 			content:     `apiKeys: ["key123 "]`,
-			expectedErr: "api key cannot contain spaces: `key123 `",
+			expectedErr: "apiKeys[0]: api key cannot contain spaces",
 		},
 		{
 			name:        "contains middle space",
 			content:     `apiKeys: ["key 123"]`,
-			expectedErr: "api key cannot contain spaces: `key 123`",
+			expectedErr: "apiKeys[0]: api key cannot contain spaces",
+		},
+		{
+			name:        "space in second key reports correct index",
+			content:     `apiKeys: ["valid-key", "bad key"]`,
+			expectedErr: "apiKeys[1]: api key cannot contain spaces",
 		},
 		{
 			name:        "empty in list with valid keys",
@@ -936,6 +1163,169 @@ models:
 		_, err := LoadConfigFromReader(strings.NewReader(content))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "globalTTL must be >= 0")
+	})
+}
+
+func TestConfig_GlobalConcurrencyLimit(t *testing.T) {
+	t.Run("defaults to 0 (no limit)", func(t *testing.T) {
+		content := `
+models:
+  model1:
+    cmd: server --port ${PORT}
+`
+		config, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.NoError(t, err)
+		assert.Equal(t, 0, config.GlobalConcurrencyLimit)
+	})
+
+	t.Run("sets the configured value", func(t *testing.T) {
+		content := `
+globalConcurrencyLimit: 4
+models:
+  model1:
+    cmd: server --port ${PORT}
+`
+		config, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.NoError(t, err)
+		assert.Equal(t, 4, config.GlobalConcurrencyLimit)
+	})
+
+	t.Run("negative value rejected", func(t *testing.T) {
+		content := `
+globalConcurrencyLimit: -1
+models:
+  model1:
+    cmd: server --port ${PORT}
+`
+		_, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "globalConcurrencyLimit must be >= 0")
+	})
+}
+
+func TestConfig_MaxRequestBodyMB(t *testing.T) {
+	t.Run("defaults to 250", func(t *testing.T) {
+		content := `
+models:
+  model1:
+    cmd: server --port ${PORT}
+`
+		config, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.NoError(t, err)
+		assert.Equal(t, 250, config.MaxRequestBodyMB)
+		assert.Equal(t, int64(250<<20), config.MaxRequestBodyBytes())
+	})
+
+	t.Run("sets the configured value", func(t *testing.T) {
+		content := `
+maxRequestBodyMB: 1024
+models:
+  model1:
+    cmd: server --port ${PORT}
+`
+		config, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.NoError(t, err)
+		assert.Equal(t, 1024, config.MaxRequestBodyMB)
+		assert.Equal(t, int64(1024<<20), config.MaxRequestBodyBytes())
+	})
+
+	for _, value := range []string{"0", "-1"} {
+		t.Run("rejects "+value, func(t *testing.T) {
+			content := `
+maxRequestBodyMB: ` + value + `
+models:
+  model1:
+    cmd: server --port ${PORT}
+`
+			_, err := LoadConfigFromReader(strings.NewReader(content))
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "maxRequestBodyMB must be >= 1")
+		})
+	}
+
+	t.Run("zero-value Config uses the default", func(t *testing.T) {
+		assert.Equal(t, int64(250<<20), Config{}.MaxRequestBodyBytes())
+	})
+}
+
+func TestConfig_UnloadTimeout(t *testing.T) {
+	t.Run("defaults to 10 seconds", func(t *testing.T) {
+		content := `
+models:
+  model1:
+    cmd: server --port ${PORT}
+`
+		config, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.NoError(t, err)
+		assert.Equal(t, DEFAULT_UNLOAD_TIMEOUT, config.UnloadTimeout)
+		assert.Equal(t, DEFAULT_UNLOAD_TIMEOUT, config.Models["model1"].UnloadTimeout)
+	})
+
+	t.Run("global unloadTimeout sets model default", func(t *testing.T) {
+		content := `
+unloadTimeout: 25
+models:
+  model1:
+    cmd: server --port ${PORT}
+`
+		config, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.NoError(t, err)
+		assert.Equal(t, 25, config.UnloadTimeout)
+		assert.Equal(t, 25, config.Models["model1"].UnloadTimeout)
+	})
+
+	t.Run("model unloadTimeout overrides global", func(t *testing.T) {
+		content := `
+unloadTimeout: 25
+models:
+  model1:
+    cmd: server --port ${PORT}
+    unloadTimeout: 45
+  model2:
+    cmd: server --port ${PORT}
+`
+		config, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.NoError(t, err)
+		assert.Equal(t, 25, config.UnloadTimeout)
+		assert.Equal(t, 45, config.Models["model1"].UnloadTimeout)
+		assert.Equal(t, 25, config.Models["model2"].UnloadTimeout)
+	})
+
+	t.Run("model unloadTimeout=0 uses global", func(t *testing.T) {
+		content := `
+unloadTimeout: 25
+models:
+  model1:
+    cmd: server --port ${PORT}
+    unloadTimeout: 0
+`
+		config, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.NoError(t, err)
+		assert.Equal(t, 25, config.Models["model1"].UnloadTimeout)
+	})
+
+	t.Run("negative global unloadTimeout rejected", func(t *testing.T) {
+		content := `
+unloadTimeout: -1
+models:
+  model1:
+    cmd: server --port ${PORT}
+`
+		_, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "unloadTimeout must be >= 0")
+	})
+
+	t.Run("negative model unloadTimeout rejected", func(t *testing.T) {
+		content := `
+models:
+  model1:
+    cmd: server --port ${PORT}
+    unloadTimeout: -1
+`
+		_, err := LoadConfigFromReader(strings.NewReader(content))
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "model model1: invalid unloadTimeout value -1")
 	})
 }
 
@@ -1506,6 +1896,23 @@ models:
 	assert.Equal(t, 90, modelConfig.Timeouts.IdleConn)
 }
 
+func TestConfig_DisableKeepAlives(t *testing.T) {
+	configYaml := `
+models:
+  model1:
+    cmd: test-server --port ${PORT}
+  model2:
+    cmd: test-server --port ${PORT}
+    disableKeepAlives: true
+`
+
+	config, err := LoadConfigFromReader(strings.NewReader(configYaml))
+	require.NoError(t, err)
+
+	assert.False(t, config.Models["model1"].DisableKeepAlives, "keep-alives stay on by default")
+	assert.True(t, config.Models["model2"].DisableKeepAlives)
+}
+
 func TestConfig_TimeoutsZeroAllowed(t *testing.T) {
 	configYaml := `
 models:
@@ -1570,6 +1977,68 @@ peers:
 	assert.Equal(t, 90, peerConfig.Timeouts.IdleConn)
 }
 
+func TestConfig_TimeoutsNotNegative(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "model connect",
+			yaml: `
+models:
+  model1:
+    cmd: test-server --port ${PORT}
+    timeouts:
+      connect: -1
+`,
+			wantErr: "model model1: timeouts.connect must be >= 0",
+		},
+		{
+			name: "model tlsHandshake",
+			yaml: `
+models:
+  model1:
+    cmd: test-server --port ${PORT}
+    timeouts:
+      tlsHandshake: -1
+`,
+			wantErr: "model model1: timeouts.tlsHandshake must be >= 0",
+		},
+		{
+			name: "peer connect",
+			yaml: `
+peers:
+  peer1:
+    proxy: http://example.com
+    models: [model1]
+    timeouts:
+      connect: -1
+`,
+			wantErr: "timeouts.connect must be >= 0",
+		},
+		{
+			name: "peer tlsHandshake",
+			yaml: `
+peers:
+  peer1:
+    proxy: https://example.com
+    models: [model1]
+    timeouts:
+      tlsHandshake: -1
+`,
+			wantErr: "timeouts.tlsHandshake must be >= 0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := LoadConfigFromReader(strings.NewReader(tt.yaml))
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
 // twoModels is a minimal models block reused by the routing tests below.
 const twoModels = `
 models:
@@ -1608,7 +2077,7 @@ matrix:
 	require.NoError(t, err)
 	assert.Equal(t, "matrix", cfg.Routing.Router.Use)
 	require.NotNil(t, cfg.Routing.Router.Settings.Matrix)
-	assert.Len(t, cfg.Routing.Router.Settings.Matrix.ExpandedSets, 2)
+	assert.NotNil(t, cfg.Routing.Router.Settings.Matrix.Program())
 }
 
 func TestConfig_Routing_RouterUseMatrix(t *testing.T) {
@@ -1628,7 +2097,7 @@ routing:
 	require.NoError(t, err)
 	assert.Equal(t, "matrix", cfg.Routing.Router.Use)
 	require.NotNil(t, cfg.Routing.Router.Settings.Matrix)
-	assert.Len(t, cfg.Routing.Router.Settings.Matrix.ExpandedSets, 2)
+	assert.NotNil(t, cfg.Routing.Router.Settings.Matrix.Program())
 }
 
 func TestConfig_Routing_RouterUseGroup(t *testing.T) {
@@ -1812,4 +2281,47 @@ models:
 	cfg, err := LoadConfigFromReader(strings.NewReader(content))
 	require.NoError(t, err)
 	assert.Equal(t, "from-env", cfg.Auth.Password)
+}
+
+func TestConfig_Routing_FifoPriorityAlias(t *testing.T) {
+	yaml := `
+models:
+  gemma:
+    cmd: echo gemma
+    proxy: http://localhost:8080
+    aliases: [g]
+  qwen:
+    cmd: echo qwen
+    proxy: http://localhost:8081
+routing:
+  scheduler:
+    settings:
+      fifo:
+        priority:
+          g: 5
+`
+	cfg, err := LoadConfigFromReader(strings.NewReader(yaml))
+	require.NoError(t, err)
+	// the scheduler looks up priorities by model ID, not by alias
+	assert.Equal(t, map[string]int{"gemma": 5}, cfg.Routing.Scheduler.Settings.Fifo.Priority)
+}
+
+func TestConfig_Routing_FifoPriorityAliasAndModel(t *testing.T) {
+	yaml := `
+models:
+  gemma:
+    cmd: echo gemma
+    proxy: http://localhost:8080
+    aliases: [g]
+routing:
+  scheduler:
+    settings:
+      fifo:
+        priority:
+          g: 5
+          gemma: 1
+`
+	_, err := LoadConfigFromReader(strings.NewReader(yaml))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "more than once")
 }

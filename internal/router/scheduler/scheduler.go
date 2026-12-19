@@ -15,13 +15,15 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
 // ErrModelNotFound is granted to callers whose model is not handled by this
-// router. The router package aliases it so SendError can match it.
-var ErrModelNotFound = fmt.Errorf("local model not found")
+// router. It is an alias for swaputil.ErrNoLocalModelFound.
+var ErrModelNotFound = swaputil.ErrNoLocalModelFound
 
 // Swapper is the eviction policy: it decides which running models must be
 // stopped before a target can serve. It is orthogonal to the scheduling
@@ -32,13 +34,13 @@ type Swapper interface {
 	// live: every process that is not stopped, unioned with the targets of
 	// in-flight swaps the scheduler has already committed to (which are not yet
 	// visible in process state). The planner does not inspect process state
-	// itself. Pure decision; must not log.
-	EvictionFor(target string, running []string) []string
+	// itself. inFlight holds request counts by model and is read-only for the
+	// duration of the call. Pure decision; must not log.
+	EvictionFor(target string, running []string, inFlight map[string]int) []string
 
-	// OnSwapStart runs once at the start of every swap, with the same running
-	// set EvictionFor was given for this decision. Planners may log their
-	// decision here at whatever verbosity they choose.
-	OnSwapStart(target string, running []string)
+	// OnSwapStart runs once per committed swap with the same inputs as
+	// EvictionFor. Planners may log their decision here.
+	OnSwapStart(target string, running []string, inFlight map[string]int)
 }
 
 // Scheduler decides what happens to each event the router's run loop receives.
@@ -47,6 +49,11 @@ type Swapper interface {
 type Scheduler interface {
 	// OnRequest handles one incoming ServeHTTP request.
 	OnRequest(req HandlerReq)
+	// OnCancel handles a request whose client has disconnected before it was
+	// granted. The scheduler must remove the request from its queue and from
+	// any in-flight swap's waiters so it never triggers a model load or grant
+	// for a caller that is no longer there.
+	OnCancel(req HandlerReq)
 	// OnSwapDone handles a swap goroutine reporting completion.
 	OnSwapDone(ev SwapDone)
 	// OnServeDone handles a tracked ServeHTTP finishing (in-flight decrement).
@@ -59,6 +66,23 @@ type Scheduler interface {
 	// swap waiters and queued requests). Process teardown is the baseRouter's
 	// responsibility.
 	OnShutdown(err error)
+	// Evictions reports, for each target, what starting it would cost right
+	// now, using the same planner inputs as an arriving request. It
+	// is read-only: it never queues, starts or stops anything. Unknown targets
+	// are omitted from the result.
+	Evictions(targets []string) map[string]Eviction
+}
+
+// Eviction describes what serving a target would cost at the moment it was
+// computed. Models is nil when the target can serve without stopping anything,
+// including when it is already running. Cost is the sum of evict_cost for
+// Models, so it can be zero even when Models is not empty. State is the
+// target's process state, reported as StateStarting while a swap to it is in
+// flight but not yet visible in process state.
+type Eviction struct {
+	Models []string
+	Cost   int64
+	State  process.ProcessState
 }
 
 // Effects is implemented by the baseRouter. The scheduler calls back through it
@@ -73,7 +97,9 @@ type Effects interface {
 	// set it hands the Swapper.
 	RunningModels() map[string]process.ProcessState
 	// StartSwap launches the swap goroutine for modelID, stopping evict first.
-	StartSwap(modelID string, evict []string)
+	// Its result identifies this generation. The returned function cancels the
+	// swap and blocks until it exits, without needing OnSwapDone to run.
+	StartSwap(modelID string, generation uint64, evict []string) func()
 	// GrantError responds to a caller with an error.
 	GrantError(req HandlerReq, err error)
 	// GrantServe hands a caller the wrapped handler for modelID and reports
@@ -85,14 +111,27 @@ type Effects interface {
 	StopProcesses(timeout time.Duration, ids []string)
 }
 
-// Factory builds a Scheduler bound to a baseRouter's Effects. The concrete
-// router captures its Swapper in the closure it passes as a Factory.
-type Factory func(name string, logger *logmon.Monitor, eff Effects) Scheduler
+// New returns a Scheduler selected by conf.Routing.Scheduler.Use, configured
+// from conf and bound to the given planner and effects. Currently only "fifo"
+// (the default) is supported.
+func New(conf config.Config, name string, logger *logmon.Monitor, planner Swapper, eff Effects) (Scheduler, error) {
+	use := conf.Routing.Scheduler.Use
+	if use == "" {
+		use = "fifo"
+	}
+	switch use {
+	case "fifo":
+		return NewFIFO(name, logger, planner, conf.Routing.Scheduler.Settings.Fifo, conf.Models, eff), nil
+	default:
+		return nil, fmt.Errorf("unsupported scheduler type: %q", use)
+	}
+}
 
 // HandlerReq is one in-flight ServeHTTP request waiting for a routing decision.
 type HandlerReq struct {
 	Model      string
 	Ctx        context.Context
+	Admit      chan error
 	Respond    chan HandlerResp
 	PositionCh chan int
 }
@@ -106,8 +145,9 @@ type HandlerResp struct {
 
 // SwapDone is reported by a swap goroutine when its target is ready (or failed).
 type SwapDone struct {
-	ModelID string
-	Err     error
+	ModelID    string
+	Generation uint64
+	Err        error
 }
 
 // ServeDoneEvent is reported when a tracked ServeHTTP handler returns.

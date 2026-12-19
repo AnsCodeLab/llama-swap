@@ -110,6 +110,33 @@ func TestSettingsEdit_SetAuthCredentials(t *testing.T) {
 	assert.Equal(t, "hunter2", cfg.Auth.Password)
 }
 
+func TestSettingsEdit_SetHubToken(t *testing.T) {
+	path := writeSettingsTestConfig(t)
+
+	require.NoError(t, SetHubToken(path, "hf_test123"))
+
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, "hf_test123", cfg.HubToken)
+
+	require.NoError(t, SetHubToken(path, "hf_rotated"))
+
+	cfg, err = LoadConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, "hf_rotated", cfg.HubToken)
+}
+
+func TestSettingsEdit_SetHubToken_EmptyRemoves(t *testing.T) {
+	path := writeSettingsTestConfig(t)
+	require.NoError(t, SetHubToken(path, "hf_test123"))
+
+	require.NoError(t, SetHubToken(path, ""))
+
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.HubToken)
+}
+
 func TestSettingsEdit_SetAuthCredentials_EmptyDisables(t *testing.T) {
 	path := writeSettingsTestConfig(t)
 	require.NoError(t, SetAuthCredentials(path, "admin", "hunter2"))

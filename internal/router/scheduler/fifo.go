@@ -3,18 +3,26 @@ package scheduler
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
+
+// defaultConcurrencyLimit caps simultaneous in-flight requests per model when
+// the model config leaves concurrencyLimit unset.
+const defaultConcurrencyLimit = 10
 
 // activeSwap tracks one in-flight swap and the callers waiting on it.
 type activeSwap struct {
-	modelID string
-	evict   []string
-	waiters []HandlerReq
+	modelID    string
+	generation uint64
+	cancel     func()
+	evict      []string
+	waiters    []HandlerReq
 }
 
 // FIFO is the default scheduler. Requests are handled in a first-in, first-out order.
@@ -33,21 +41,41 @@ type FIFO struct {
 	cfg     config.FifoConfig
 	effects Effects
 
+	limits   map[string]int
+	costs    map[string]int64
 	active   map[string]*activeSwap
+	reserved map[string]int
 	inFlight map[string]int
 	queued   []HandlerReq
+
+	nextGeneration uint64
 }
 
-// NewFIFO builds a FIFO scheduler. It matches scheduler.Factory once a planner
-// is captured in a closure.
-func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.FifoConfig, eff Effects) *FIFO {
+// NewFIFO builds a FIFO scheduler. Per-model concurrency limits are derived
+// from models: each model's ConcurrencyLimit overrides defaultConcurrencyLimit
+// when set to a value greater than zero.
+func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.FifoConfig, models map[string]config.ModelConfig, eff Effects) *FIFO {
+	limits := make(map[string]int, len(models))
+	costs := make(map[string]int64, len(models))
+	for id, mc := range models {
+		costs[id] = mc.EvictCost
+		limit := defaultConcurrencyLimit
+		if mc.ConcurrencyLimit > 0 {
+			limit = mc.ConcurrencyLimit
+		}
+		limits[id] = limit
+	}
+
 	return &FIFO{
 		name:     name,
 		logger:   logger,
 		planner:  planner,
 		cfg:      cfg,
 		effects:  eff,
+		limits:   limits,
+		costs:    costs,
 		active:   make(map[string]*activeSwap),
+		reserved: make(map[string]int),
 		inFlight: make(map[string]int),
 	}
 }
@@ -76,7 +104,11 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 	state, ok := s.effects.ModelState(req.Model)
 	if !ok {
 		s.logger.Debugf("%s: model %s not handled by this router", s.name, req.Model)
-		s.effects.GrantError(req, ErrModelNotFound)
+		s.rejectAdmission(req, ErrModelNotFound)
+		return
+	}
+
+	if !s.admit(req) {
 		return
 	}
 
@@ -88,7 +120,7 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 	}
 
 	running := s.runningSet(req.Model)
-	evict := s.planner.EvictionFor(req.Model, running)
+	evict := s.planner.EvictionFor(req.Model, running, s.inFlight)
 
 	// (3) Fast path: ready, nothing to evict, and nobody is evicting us.
 	if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
@@ -116,20 +148,63 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 	s.startSwap(req, evict, running)
 }
 
+// OnCancel removes a request whose client has disconnected from the queue and
+// from every in-flight swap's waiters. If the request was the sole waiter of an
+// active swap, the swap goroutine is left to complete on its own — OnSwapDone
+// will find no waiters and simply clean up. This prevents drainQueue from ever
+// starting a model load for a caller that is no longer there.
+func (s *FIFO) OnCancel(req HandlerReq) {
+	removed := false
+
+	// Prune from the queue.
+	if len(s.queued) > 0 {
+		kept := s.queued[:0]
+		for _, q := range s.queued {
+			if q.Respond == req.Respond {
+				removed = true
+				s.release(q.Model)
+				continue
+			}
+			kept = append(kept, q)
+		}
+		s.queued = kept
+	}
+
+	// Prune from any active swap's waiters.
+	for _, sw := range s.active {
+		filtered := sw.waiters[:0]
+		for _, w := range sw.waiters {
+			if w.Respond == req.Respond {
+				removed = true
+				s.release(w.Model)
+				continue
+			}
+			filtered = append(filtered, w)
+		}
+		sw.waiters = filtered
+	}
+
+	if removed {
+		s.logger.Debugf("%s: cancelled request for model %s pruned from scheduler", s.name, req.Model)
+		broadcastQueuePositions(s.queued)
+	}
+}
+
 // OnSwapDone fans the result out to every waiter that joined this swap, removes
 // the swap from the active map, then walks the queue once, promoting any items
 // that no longer collide with the remaining active set. FIFO order is preserved:
 // items still blocked stay in place.
 func (s *FIFO) OnSwapDone(ev SwapDone) {
 	sw, ok := s.active[ev.ModelID]
-	if !ok {
+	if !ok || sw.generation != ev.Generation {
 		return
 	}
+	sw.cancel()
 	delete(s.active, ev.ModelID)
 
 	for _, w := range sw.waiters {
 		if ev.Err != nil {
-			s.effects.GrantError(w, ev.Err)
+			s.grantError(w, ev.Err)
 		} else {
 			s.grantHandler(w, ev.ModelID)
 		}
@@ -143,6 +218,7 @@ func (s *FIFO) OnSwapDone(ev SwapDone) {
 // have evicted this (now-idle) process can now proceed.
 func (s *FIFO) OnServeDone(ev ServeDoneEvent) {
 	s.inFlight[ev.ModelID]--
+	s.release(ev.ModelID)
 	if s.inFlight[ev.ModelID] <= 0 {
 		delete(s.inFlight, ev.ModelID)
 		s.drainQueue()
@@ -160,16 +236,16 @@ func (s *FIFO) OnUnload(targets []string, timeout time.Duration) {
 		targetSet[id] = true
 	}
 
-	// Release waiters of any in-flight swap whose target is being unloaded.
-	// The swap goroutine itself is left to finish on its own; when its
-	// SwapDone arrives, OnSwapDone will find no entry in active and drop it.
+	// Cancel and join swaps before stopping their targets: otherwise a swap
+	// still evicting siblings could restart its target after the unload.
 	for id := range targetSet {
 		sw, ok := s.active[id]
 		if !ok {
 			continue
 		}
+		sw.cancel()
 		for _, w := range sw.waiters {
-			s.effects.GrantError(w, unloadErr)
+			s.grantError(w, unloadErr)
 		}
 		delete(s.active, id)
 	}
@@ -180,7 +256,7 @@ func (s *FIFO) OnUnload(targets []string, timeout time.Duration) {
 		kept := s.queued[:0]
 		for _, w := range s.queued {
 			if targetSet[w.Model] {
-				s.effects.GrantError(w, unloadErr)
+				s.grantError(w, unloadErr)
 				continue
 			}
 			kept = append(kept, w)
@@ -199,38 +275,146 @@ func (s *FIFO) OnUnload(targets []string, timeout time.Duration) {
 	s.drainQueue()
 }
 
+// Evictions plans each target with the same inputs as OnRequest.
+func (s *FIFO) Evictions(targets []string) map[string]Eviction {
+	out := make(map[string]Eviction, len(targets))
+	for _, target := range targets {
+		state, ok := s.effects.ModelState(target)
+		if !ok {
+			continue
+		}
+		// A request for a target with a swap in flight joins that swap
+		// (OnRequest step 2), so it stops nothing beyond what is committed.
+		if _, swapping := s.active[target]; swapping {
+			if state != process.StateReady {
+				state = process.StateStarting
+			}
+			out[target] = Eviction{State: state}
+			continue
+		}
+		evict := s.planner.EvictionFor(target, s.runningSet(target), s.inFlight)
+		var cost int64
+		for _, id := range evict {
+			cost += s.costs[id]
+		}
+		out[target] = Eviction{Models: evict, Cost: cost, State: state}
+	}
+	return out
+}
+
 // OnShutdown grants err to every waiter still held by the scheduler.
 func (s *FIFO) OnShutdown(err error) {
 	for _, sw := range s.active {
+		sw.cancel()
 		for _, w := range sw.waiters {
-			s.effects.GrantError(w, err)
+			s.grantError(w, err)
 		}
 	}
 	for _, w := range s.queued {
-		s.effects.GrantError(w, err)
+		s.grantError(w, err)
 	}
 }
 
 // grantHandler hands the caller a tracked handler for modelID and, only if the
 // caller was still there to receive it, bumps the in-flight count. Incrementing
 // when the grant failed would strand the counter and block future evictions.
+// Concurrency-limit rejection happens earlier in admit, before a request can
+// start the loading stream.
 func (s *FIFO) grantHandler(req HandlerReq, modelID string) {
+	if err := swaputil.SetReqData(req.Ctx, "fifo_priority", strconv.Itoa(s.cfg.Priority[req.Model])); err != nil {
+		s.logger.Debugf("failed to set fifo_priority metadata: %v", err)
+	}
+
 	if s.effects.GrantServe(req, modelID) {
 		s.inFlight[modelID]++
+	} else {
+		s.release(modelID)
 	}
 }
 
-// startSwap records the swap as active and launches it via Effects. running is
-// the set EvictionFor saw, forwarded to OnSwapStart so the planner logs against
-// the same picture it decided on.
-func (s *FIFO) startSwap(initial HandlerReq, evict, running []string) {
-	s.active[initial.Model] = &activeSwap{
-		modelID: initial.Model,
-		evict:   evict,
-		waiters: []HandlerReq{initial},
+// grantError reports a post-admission error to the caller and releases the
+// request's reserved concurrency slot.
+func (s *FIFO) grantError(req HandlerReq, err error) {
+	s.release(req.Model)
+	s.effects.GrantError(req, err)
+}
+
+// admit performs the pre-stream admission handshake. Accepted requests reserve
+// one future serving slot until they serve, cancel while waiting, or receive a
+// post-admission error.
+func (s *FIFO) admit(req HandlerReq) bool {
+	if s.reserved[req.Model] >= s.limit(req.Model) {
+		s.rejectAdmission(req, swaputil.ConcurrencyLimitError{})
+		return false
 	}
-	s.planner.OnSwapStart(initial.Model, running)
-	s.effects.StartSwap(initial.Model, evict)
+	if !sendAdmission(req, nil) {
+		return false
+	}
+	s.reserved[req.Model]++
+	return true
+}
+
+func (s *FIFO) rejectAdmission(req HandlerReq, err error) {
+	sendAdmission(req, err)
+}
+
+func sendAdmission(req HandlerReq, err error) bool {
+	if req.Admit == nil {
+		return true
+	}
+	done := reqDone(req)
+	select {
+	case <-done:
+		return false
+	default:
+	}
+	select {
+	case req.Admit <- err:
+		return true
+	case <-done:
+		return false
+	}
+}
+
+func reqDone(req HandlerReq) <-chan struct{} {
+	if req.Ctx == nil {
+		return nil
+	}
+	return req.Ctx.Done()
+}
+
+func (s *FIFO) release(modelID string) {
+	if s.reserved[modelID] <= 0 {
+		panic(fmt.Sprintf("%s: release without reservation for model %s", s.name, modelID))
+	}
+	s.reserved[modelID]--
+	if s.reserved[modelID] == 0 {
+		delete(s.reserved, modelID)
+	}
+}
+
+// limit returns the per-model concurrency cap, defaulting to
+// defaultConcurrencyLimit when the model has no explicit entry.
+func (s *FIFO) limit(modelID string) int {
+	if l, ok := s.limits[modelID]; ok {
+		return l
+	}
+	return defaultConcurrencyLimit
+}
+
+// startSwap records the swap as active and launches it via Effects. It passes
+// the same running set and in-flight counts to the planner for logging.
+func (s *FIFO) startSwap(initial HandlerReq, evict, running []string) {
+	s.nextGeneration++
+	sw := &activeSwap{
+		modelID:    initial.Model,
+		generation: s.nextGeneration,
+		evict:      evict,
+		waiters:    []HandlerReq{initial},
+	}
+	s.active[initial.Model] = sw
+	s.planner.OnSwapStart(initial.Model, running, s.inFlight)
+	sw.cancel = s.effects.StartSwap(initial.Model, sw.generation, evict)
 }
 
 // enqueue inserts req into the queue in priority order: it goes just before the
@@ -265,7 +449,7 @@ func (s *FIFO) drainQueue() {
 	for _, req := range pending {
 		state, ok := s.effects.ModelState(req.Model)
 		if !ok {
-			s.effects.GrantError(req, ErrModelNotFound)
+			s.grantError(req, ErrModelNotFound)
 			continue
 		}
 		if sw, ok := s.active[req.Model]; ok {
@@ -274,7 +458,7 @@ func (s *FIFO) drainQueue() {
 			continue
 		}
 		running := s.runningSet(req.Model)
-		evict := s.planner.EvictionFor(req.Model, running)
+		evict := s.planner.EvictionFor(req.Model, running, s.inFlight)
 		if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
 			s.logger.Debugf("%s: queued request for model %s now served fast-path", s.name, req.Model)
 			s.grantHandler(req, req.Model)

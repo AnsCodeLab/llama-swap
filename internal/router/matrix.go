@@ -2,39 +2,56 @@ package router
 
 import (
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
+	"github.com/mostlygeek/llama-swap/internal/matrix"
 	"github.com/mostlygeek/llama-swap/internal/process"
-	"github.com/mostlygeek/llama-swap/internal/router/scheduler"
 )
 
 type Matrix struct {
 	*baseRouter
 }
 
-func NewMatrix(conf config.Config, proxylog, upstreamlog *logmon.Monitor) (*Matrix, error) {
+func NewMatrix(conf config.Config, logs *logmon.Group) (*Matrix, error) {
 	mtx := conf.Routing.Router.Settings.Matrix
 	if mtx == nil {
 		return nil, fmt.Errorf("matrix router requires a matrix configuration")
 	}
+	if mtx.Program() == nil {
+		if err := config.ValidateMatrix(mtx, conf.Models); err != nil {
+			return nil, fmt.Errorf("compiling matrix configuration: %w", err)
+		}
+	}
+	models, mode := mtx.Program().SynthesizedOrphans()
+	switch mode {
+	case "synthesized":
+		logs.ProxyLogs.Infof("matrix: synthesized set %q = (%s)", matrix.OrphanSetName, strings.Join(models, " | "))
+	case "empty":
+		logs.ProxyLogs.Infof("matrix: synthesized set %q is empty; +%s terms dropped", matrix.OrphanSetName, matrix.OrphanSetName)
+	case "user-defined":
+		logs.ProxyLogs.Infof("matrix: set %q is user-defined; orphan synthesis disabled", matrix.OrphanSetName)
+	}
 
 	swapper := &matrixSwapper{
-		solver: newMatrixSolver(mtx.ExpandedSets, mtx.ResolvedEvictCosts()),
-		logger: proxylog,
+		solver: newMatrixSolver(mtx.Program(), mtx.ResolvedEvictCosts()),
+		logger: logs.ProxyLogs,
 	}
 
 	// Build a process for every model in the config. Any model can run alone
 	// even if it is not part of a set; this mirrors proxy.NewMatrix.
 	processes := make(map[string]process.Process, len(conf.Models))
-	base := newBaseRouter("matrix", conf, processes, proxylog,
-		func(name string, logger *logmon.Monitor, eff scheduler.Effects) scheduler.Scheduler {
-			return scheduler.NewFIFO(name, logger, swapper, conf.Routing.Scheduler.Settings.Fifo, eff)
-		})
+	base, err := newBaseRouter("matrix", conf, processes, logs.ProxyLogs, swapper)
+	if err != nil {
+		return nil, fmt.Errorf("creating base router: %w", err)
+	}
 
 	for mid, modelCfg := range conf.Models {
-		procLog := logmon.NewWriter(upstreamlog)
-		p, err := process.New(base.procCtx, mid, modelCfg, procLog, proxylog)
+		procLog := logmon.NewWriter(logs.UpstreamLogs)
+		p, err := process.New(base.procCtx, mid, modelCfg, procLog, logs.ProxyLogs)
 		if err != nil {
 			base.shutdownFn()
 			base.procCancel()
@@ -50,17 +67,34 @@ func NewMatrix(conf config.Config, proxylog, upstreamlog *logmon.Monitor) (*Matr
 
 // matrixSwapper decides evictions by asking the matrix solver against the
 // running set the scheduler hands it.
+//
+// FIFO plans and commits a swap on the same event-loop goroutine, so
+// OnSwapStart can log the decision that was just made.
 type matrixSwapper struct {
 	solver *matrixSolver
 	logger *logmon.Monitor
+
+	lastTarget   string
+	lastRunning  []string
+	lastInFlight map[string]int
+	lastResult   solveResult
+	lastValid    bool
 }
 
-func (p *matrixSwapper) EvictionFor(target string, running []string) []string {
-	return p.solver.Solve(target, running).Evict
+func (p *matrixSwapper) EvictionFor(target string, running []string, inFlight map[string]int) []string {
+	if !p.lastValid || p.lastTarget != target || !slices.Equal(p.lastRunning, running) || !maps.Equal(p.lastInFlight, inFlight) {
+		p.lastResult = p.solver.Solve(target, running, inFlight)
+		p.lastTarget = target
+		p.lastRunning = slices.Clone(running)
+		p.lastInFlight = maps.Clone(inFlight)
+		p.lastValid = true
+	}
+	return p.lastResult.Evict
 }
 
-func (p *matrixSwapper) OnSwapStart(target string, running []string) {
-	result := p.solver.Solve(target, running)
+func (p *matrixSwapper) OnSwapStart(target string, running []string, inFlight map[string]int) {
+	p.EvictionFor(target, running, inFlight)
+	result := p.lastResult
 	switch {
 	case len(result.Evict) > 0:
 		p.logger.Infof("matrix: model=%s set=%s dsl=%q evict=%v target=%v cost=%d",

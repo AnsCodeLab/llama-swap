@@ -20,7 +20,7 @@ models: {}
 	require.NoError(t, err)
 	assert.Equal(t, "/tmp/models", cfg.ModelsDir)
 	assert.Equal(t, "abc123", cfg.HubToken)
-	assert.Equal(t, "${llama-server} --port ${PORT} -m ${MODEL_PATH}", cfg.HubCmdTemplate)
+	assert.Equal(t, "/usr/bin/llama-server --port ${PORT} -m ${MODEL_PATH}", cfg.HubCmdTemplate)
 }
 
 func TestConfig_HubSettingsDefaults(t *testing.T) {

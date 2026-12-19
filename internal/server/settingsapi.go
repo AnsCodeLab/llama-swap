@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
-	"github.com/mostlygeek/llama-swap/internal/router"
+	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
 // settingsEnabled gates every /api/settings write endpoint: persisting
@@ -18,13 +18,13 @@ import (
 // already exists.
 func (s *Server) settingsEnabled(w http.ResponseWriter, r *http.Request) bool {
 	if s.configPath == "" {
-		router.SendResponse(w, r, http.StatusServiceUnavailable,
+		swaputil.SendResponse(w, r, http.StatusServiceUnavailable,
 			"settings management is unavailable: no config file path")
 		return false
 	}
 	if !s.hasBootstrapCredential() {
-		router.SendResponse(w, r, http.StatusServiceUnavailable,
-			"settings management is locked: add one apiKeys entry or an auth.username/password pair to config.yaml by hand first (see docs/configuration.md), then this page can manage further keys and credentials")
+		swaputil.SendResponse(w, r, http.StatusServiceUnavailable,
+			"settings management is locked: add one apiKeys entry or an auth.username/password pair to config.yaml by hand first (see docs/config.example.yaml), then this page can manage further keys and credentials")
 		return false
 	}
 	return true
@@ -78,15 +78,15 @@ func (s *Server) handleSettingsAuthSet(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		router.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with username and password")
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with username and password")
 		return
 	}
 	if (req.Username == "") != (req.Password == "") {
-		router.SendResponse(w, r, http.StatusBadRequest, "username and password must both be set, or both empty to disable protection")
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "username and password must both be set, or both empty to disable protection")
 		return
 	}
 	if err := config.SetAuthCredentials(s.configPath, req.Username, req.Password); err != nil {
-		router.SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("failed to save credentials: %v", err))
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("failed to save credentials: %v", err))
 		return
 	}
 	s.requestReload()
@@ -123,7 +123,7 @@ func (s *Server) handleSettingsAPIKeyReveal(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	router.SendResponse(w, r, http.StatusNotFound, "no API key with that id")
+	swaputil.SendResponse(w, r, http.StatusNotFound, "no API key with that id")
 }
 
 func (s *Server) handleSettingsAPIKeyGenerate(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +135,7 @@ func (s *Server) handleSettingsAPIKeyGenerate(w http.ResponseWriter, r *http.Req
 	}
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
-			router.SendResponse(w, r, http.StatusBadRequest, "invalid JSON body")
+			swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
 	}
@@ -143,7 +143,7 @@ func (s *Server) handleSettingsAPIKeyGenerate(w http.ResponseWriter, r *http.Req
 
 	id, key, err := config.AddAPIKey(s.configPath, label)
 	if err != nil {
-		router.SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("failed to save API key: %v", err))
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("failed to save API key: %v", err))
 		return
 	}
 	s.requestReload()
@@ -158,16 +158,44 @@ func (s *Server) handleSettingsAPIKeyDelete(w http.ResponseWriter, r *http.Reque
 		ID string `json:"id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
-		router.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with id")
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with id")
 		return
 	}
 	found, err := config.RemoveAPIKey(s.configPath, req.ID)
 	if err != nil {
-		router.SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("failed to update config: %v", err))
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("failed to update config: %v", err))
 		return
 	}
 	if !found {
-		router.SendResponse(w, r, http.StatusNotFound, "no API key with that id")
+		swaputil.SendResponse(w, r, http.StatusNotFound, "no API key with that id")
+		return
+	}
+	s.requestReload()
+	sendJSON(w, map[string]string{"msg": "ok"})
+}
+
+// handleSettingsHubGet reports whether a HuggingFace token is configured.
+// The token itself is never returned: it is a secret, and the UI only needs
+// to know whether one is set.
+func (s *Server) handleSettingsHubGet(w http.ResponseWriter, r *http.Request) {
+	sendJSON(w, map[string]any{"configured": s.cfg.HubToken != ""})
+}
+
+// handleSettingsHubSet stores a HuggingFace token for gated or
+// rate-limited repos, or clears it when the token is empty.
+func (s *Server) handleSettingsHubSet(w http.ResponseWriter, r *http.Request) {
+	if !s.settingsEnabled(w, r) {
+		return
+	}
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with token")
+		return
+	}
+	if err := config.SetHubToken(s.configPath, strings.TrimSpace(req.Token)); err != nil {
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("failed to save token: %v", err))
 		return
 	}
 	s.requestReload()

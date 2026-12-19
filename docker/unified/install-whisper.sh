@@ -5,8 +5,15 @@ set -e
 
 COMMIT_HASH="${1:-master}"
 BACKEND="${BACKEND:-cuda}"
+WHISPER_FFMPEG="${WHISPER_FFMPEG:-yes}"
 
 mkdir -p /install/bin /install/lib
+
+if [[ "${WHISPER_FFMPEG,,}" == "yes" || "${WHISPER_FFMPEG,,}" == "true" ]]; then
+    WHISPER_FFMPEG_ENABLED=1
+else
+    WHISPER_FFMPEG_ENABLED=0
+fi
 
 # Clone and checkout (init-based so cache-mounted /src/whisper.cpp/build dir doesn't break clone)
 echo "=== Cloning whisper.cpp at ${COMMIT_HASH} ==="
@@ -32,6 +39,9 @@ if [ "$BACKEND" = "cuda" ]; then
         -DGGML_CUDA=ON
         -DGGML_VULKAN=OFF
         "-DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES:?CMAKE_CUDA_ARCHITECTURES must be set}"
+        # ggml only routes CUDA through ccache itself when no C/C++ launcher is
+        # set, and the launchers above are set, so name it for CUDA too.
+        -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
         "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
         "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs -lcuda"
         "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs -lcuda"
@@ -41,6 +51,10 @@ elif [ "$BACKEND" = "vulkan" ]; then
         -DGGML_CUDA=OFF
         -DGGML_VULKAN=ON
     )
+fi
+
+if [ "$WHISPER_FFMPEG_ENABLED" -eq 1 ]; then
+    CMAKE_FLAGS+=(-DWHISPER_FFMPEG=ON)
 fi
 
 TARGETS=(whisper-cli whisper-server)

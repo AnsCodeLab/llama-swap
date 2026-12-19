@@ -6,14 +6,13 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/process"
-	"github.com/mostlygeek/llama-swap/internal/router/scheduler"
 )
 
 type Group struct {
 	*baseRouter
 }
 
-func NewGroup(conf config.Config, proxylog, upstreamlog *logmon.Monitor) (*Group, error) {
+func NewGroup(conf config.Config, logs *logmon.Group) (*Group, error) {
 	modelToGroup := make(map[string]string)
 	for gid, gcfg := range conf.Routing.Router.Settings.Groups {
 		for _, mid := range gcfg.Members {
@@ -30,10 +29,10 @@ func NewGroup(conf config.Config, proxylog, upstreamlog *logmon.Monitor) (*Group
 	}
 
 	processes := make(map[string]process.Process, len(modelToGroup))
-	base := newBaseRouter("group", conf, processes, proxylog,
-		func(name string, logger *logmon.Monitor, eff scheduler.Effects) scheduler.Scheduler {
-			return scheduler.NewFIFO(name, logger, swapper, conf.Routing.Scheduler.Settings.Fifo, eff)
-		})
+	base, err := newBaseRouter("group", conf, processes, logs.ProxyLogs, swapper)
+	if err != nil {
+		return nil, fmt.Errorf("creating base router: %w", err)
+	}
 
 	for mid := range modelToGroup {
 		modelCfg, _, ok := conf.FindConfig(mid)
@@ -42,8 +41,8 @@ func NewGroup(conf config.Config, proxylog, upstreamlog *logmon.Monitor) (*Group
 			base.procCancel()
 			return nil, fmt.Errorf("no model config for %q", mid)
 		}
-		procLog := logmon.NewWriter(upstreamlog)
-		p, err := process.New(base.procCtx, mid, modelCfg, procLog, proxylog)
+		procLog := logmon.NewWriter(logs.UpstreamLogs)
+		p, err := process.New(base.procCtx, mid, modelCfg, procLog, logs.ProxyLogs)
 		if err != nil {
 			base.shutdownFn()
 			base.procCancel()
@@ -68,7 +67,7 @@ type groupSwapper struct {
 	modelToGroup map[string]string
 }
 
-func (p *groupSwapper) EvictionFor(target string, running []string) []string {
+func (p *groupSwapper) EvictionFor(target string, running []string, _ map[string]int) []string {
 	tg := p.modelToGroup[target]
 	tgCfg := p.config.Routing.Router.Settings.Groups[tg]
 
@@ -104,4 +103,4 @@ func (p *groupSwapper) EvictionFor(target string, running []string) []string {
 	return result
 }
 
-func (p *groupSwapper) OnSwapStart(target string, running []string) {}
+func (p *groupSwapper) OnSwapStart(string, []string, map[string]int) {}

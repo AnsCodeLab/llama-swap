@@ -13,15 +13,22 @@ import (
 
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/hub"
+	hwsnap "github.com/mostlygeek/llama-swap/internal/hw"
 )
 
 func newHubTestServer(t *testing.T, yamlCfg string) *Server {
 	t.Helper()
+	return newHubTestServerWithManager(t, yamlCfg, true)
+}
+
+func newHubTestServerWithManager(t *testing.T, yamlCfg string, withManager bool) *Server {
+	t.Helper()
 	cfg, err := config.LoadConfigFromReader(strings.NewReader(yamlCfg))
 	require.NoError(t, err)
-	muxLog, proxyLog, upstreamLog := NewLoggers("none")
-	srv, err := New(cfg, muxLog, proxyLog, upstreamLog, nil, BuildInfo{})
-	require.NoError(t, err)
+	srv := newTestServerWithConfig(cfg, newStubRouter(nil, ""), newStubRouter(nil, ""))
+	if withManager {
+		srv.SetHubManager(hub.NewManager(hub.Options{}))
+	}
 	t.Cleanup(func() { srv.Shutdown(time.Second) })
 	return srv
 }
@@ -37,7 +44,7 @@ func TestHubAPI_DisabledWithoutModelsDir(t *testing.T) {
 }
 
 func TestHubAPI_DisabledWithoutManager(t *testing.T) {
-	srv := newHubTestServer(t, "modelsDir: /tmp\nmodels: {}\n")
+	srv := newHubTestServerWithManager(t, "modelsDir: /tmp\nmodels: {}\n", false)
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/hub/downloads", nil))
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
@@ -45,6 +52,14 @@ func TestHubAPI_DisabledWithoutManager(t *testing.T) {
 
 func TestHubAPI_Hardware(t *testing.T) {
 	srv := newHubTestServer(t, "models: {}\n")
+	vram := uint64(8 * 1024 * 1024 * 1024)
+	model := "Test GPU"
+	srv.hardware = &hwsnap.HardwareSnapshot{
+		Memory: hwsnap.SystemMemory{CapacityBytes: 16 * 1024 * 1024 * 1024},
+		Accelerators: []hwsnap.Accelerator{
+			{Memory: hwsnap.AcceleratorMemory{CapacityBytes: &vram}, Model: &model},
+		},
+	}
 
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/hub/hardware", nil))
@@ -56,8 +71,9 @@ func TestHubAPI_Hardware(t *testing.T) {
 		GpuName string `json:"gpuName"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &hw))
-	assert.Greater(t, hw.RamMB, 0)
-	assert.GreaterOrEqual(t, hw.VramMB, 0)
+	assert.Equal(t, 16*1024, hw.RamMB)
+	assert.Equal(t, 8*1024, hw.VramMB)
+	assert.Equal(t, "Test GPU", hw.GpuName)
 }
 
 func TestHubAPI_RejectsInvalidRepoName(t *testing.T) {

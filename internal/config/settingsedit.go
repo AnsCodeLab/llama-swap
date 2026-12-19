@@ -86,6 +86,29 @@ func RemoveAPIKey(configPath, id string) (bool, error) {
 
 // SetAuthCredentials writes (or, if both are empty, clears) the top-level
 // auth: mapping.
+// SetHubToken writes (or removes, when token is empty) the top-level scalar
+// hubToken used for gated or rate-limited HuggingFace repos.
+func SetHubToken(configPath, token string) error {
+	return EditConfig(configPath, func(root *yaml.Node) error {
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			if root.Content[i].Value != "hubToken" {
+				continue
+			}
+			if token == "" {
+				root.Content = append(root.Content[:i], root.Content[i+2:]...)
+			} else {
+				root.Content[i+1] = StrNode(token, yaml.DoubleQuotedStyle)
+			}
+			return nil
+		}
+		if token != "" {
+			root.Content = append(root.Content,
+				StrNode("hubToken", 0), StrNode(token, yaml.DoubleQuotedStyle))
+		}
+		return nil
+	})
+}
+
 func SetAuthCredentials(configPath, username, password string) error {
 	return EditConfig(configPath, func(root *yaml.Node) error {
 		auth, err := MappingChild(root, "auth")

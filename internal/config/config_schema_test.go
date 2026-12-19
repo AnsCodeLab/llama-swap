@@ -9,12 +9,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// TestConfig_ExampleMatchesSchema validates that config.example.yaml conforms to
-// config-schema.json. Both files live at the repository root.
+// TestConfig_ExampleMatchesSchema validates that docs/config.example.yaml
+// conforms to docs/config-schema.json.
 func TestConfig_ExampleMatchesSchema(t *testing.T) {
 	const (
-		schemaPath  = "../../config-schema.json"
-		examplePath = "../../config.example.yaml"
+		schemaPath  = "../../docs/config-schema.json"
+		examplePath = "../../docs/config.example.yaml"
 	)
 
 	schemaBytes, err := os.ReadFile(schemaPath)
@@ -56,5 +56,169 @@ func TestConfig_ExampleMatchesSchema(t *testing.T) {
 
 	if err := resolved.Validate(instance); err != nil {
 		t.Fatalf("config.example.yaml does not match config-schema.json:\n%v", err)
+	}
+}
+
+// TestConfig_SchemaChecksMonitorSettings checks that config-schema.json
+// validates a monitor's settings against the monitor named in `use`.
+func TestConfig_SchemaChecksMonitorSettings(t *testing.T) {
+	schemaBytes, err := os.ReadFile("../../docs/config-schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema jsonschema.Schema
+	if err := json.Unmarshal(schemaBytes, &schema); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := schema.Resolve(&jsonschema.ResolveOptions{BaseURI: "https://github.com/mostlygeek/llama-swap/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validate := func(monitor string) error {
+		var instance any
+		if err := json.Unmarshal([]byte(`{"models":{},"performance":{"monitors":[`+monitor+`]}}`), &instance); err != nil {
+			t.Fatal(err)
+		}
+		return resolved.Validate(instance)
+	}
+
+	for _, ok := range []string{
+		`{"use":"sysmon"}`,
+		`{"use":"sysmon","settings":null}`,
+		`{"use":"lactd","settings":{"socket":"/run/lactd.sock","every":"30s"}}`,
+		`{"use":"nvidia-smi","settings":{"path":"/usr/bin/nvidia-smi","disableIdlePause":true}}`,
+		`{"use":"sysfs"}`,
+		`{"use":"xpu-smi","settings":{"path":"/usr/bin/xpu-smi"}}`,
+		`{"use":"testdata-smi","settings":{"gpus":4,"scenario":"split","omit":["gpu.fan"],"backfill":false}}`,
+	} {
+		if err := validate(ok); err != nil {
+			t.Errorf("%s: unexpected error: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		`{"use":"nope"}`,
+		`{"settings":{}}`,
+		`{"use":"sysmon","settings":{"path":"/x"}}`,
+		`{"use":"lactd","settings":{"path":"/x"}}`,
+		`{"use":"rocm-smi","extra":1}`,
+		`{"use":"sysfs","settings":{"path":"/x"}}`,
+		`{"use":"xpu-smi","settings":{"device":"x"}}`,
+		`{"use":"testdata-smi","settings":{"scenario":"busy"}}`,
+		`{"use":"testdata-smi","settings":{"gpus":17}}`,
+	} {
+		if err := validate(bad); err == nil {
+			t.Errorf("%s: expected a schema error", bad)
+		}
+	}
+}
+
+// TestConfig_SchemaChecksAuthHooks checks that config-schema.json validates
+// the fork's auth object and apiKeys entry shapes.
+func TestConfig_SchemaChecksAuthHooks(t *testing.T) {
+	schemaBytes, err := os.ReadFile("../../docs/config-schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema jsonschema.Schema
+	if err := json.Unmarshal(schemaBytes, &schema); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := schema.Resolve(&jsonschema.ResolveOptions{BaseURI: "https://github.com/mostlygeek/llama-swap/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validate := func(doc string) error {
+		var instance any
+		if err := json.Unmarshal([]byte(`{"models":{},`+doc+`}`), &instance); err != nil {
+			t.Fatal(err)
+		}
+		return resolved.Validate(instance)
+	}
+
+	for _, ok := range []string{
+		`"auth":{"username":"admin","password":"hunter2"}`,
+		`"auth":{"username":"admin","password":"hunter2"},"apiKeys":["k1"]`,
+		`"auth":null`,
+		`"auth":null,"apiKeys":["k1",{"key":"k2","label":"ci"}]`,
+		`"apiKeys":["k1",{"key":"k2","id":"abc","label":"ci","createdAt":"2026-07-07T00:00:00Z"}]`,
+		`"modelsDir":"/data/models","hubToken":"hf_abc","hubCmdTemplate":"llama-server --port ${PORT} -m ${MODEL_PATH}"`,
+	} {
+		if err := validate(ok); err != nil {
+			t.Errorf("%s: unexpected error: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		`"auth":[]`,
+		`"auth":[{"use":"allow"}]`,
+		`"auth":{"username":"admin"}`,
+		`"auth":{"username":"admin","password":"x","extra":true}`,
+		`"apiKeys":[{}]`,
+		`"apiKeys":[{"key":""}]`,
+		`"apiKeys":[{"key":"k","bogus":1}]`,
+	} {
+		if err := validate(bad); err == nil {
+			t.Errorf("%s: expected a validation error", bad)
+		}
+	}
+}
+
+// TestConfig_SchemaChecksGrantHooks checks that config-schema.json validates
+// a grant hook's settings against the hook named in `use`.
+func TestConfig_SchemaChecksGrantHooks(t *testing.T) {
+	schemaBytes, err := os.ReadFile("../../docs/config-schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema jsonschema.Schema
+	if err := json.Unmarshal(schemaBytes, &schema); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := schema.Resolve(&jsonschema.ResolveOptions{BaseURI: "https://github.com/mostlygeek/llama-swap/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	validate := func(doc string) error {
+		var instance any
+		if err := json.Unmarshal([]byte(`{"models":{},"grants":[`+doc+`]}`), &instance); err != nil {
+			t.Fatal(err)
+		}
+		return resolved.Validate(instance)
+	}
+
+	for _, ok := range []string{
+		`{"use":"sourceIP","settings":{"cidrs":["10.0.0.0/8"]},"grants":["operator"]}`,
+		`{"use":"keyName","settings":{"names":["ci-*"]},"grants":[{"allowHeaderFlag":"no-capture"}]}`,
+		`{"use":"keyName","settings":{"names":["ci-*"]},"grants":["skipCapture"]}`,
+		`{"use":"header","settings":{"name":"X-Team"},"grants":[{"model":"research/**"}]}`,
+		`{"use":"header","settings":{"name":"X-Team","values":["a"]},"grants":["upstream"]}`,
+		`{"use":"rules","settings":{"rules":[{"when":"keyName(a) | sourceIP(10.0.0.0/8)","grants":["inference"]}]}}`,
+		`{"use":"rules","settings":{"rules":[{"when":"keyName(a)","grants":["inference"]}]},"grants":[]}`,
+	} {
+		if err := validate(ok); err != nil {
+			t.Errorf("%s: unexpected error: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		`{"use":"geoip","settings":{},"grants":["operator"]}`,
+		`{"use":"sourceIP","grants":["operator"]}`,
+		`{"use":"sourceIP","settings":{"cidrs":["10.0.0.0/8"]}}`,
+		`{"use":"sourceIP","settings":{"cidrs":["10.0.0.0/8"],"grants":["operator"]}}`,
+		`{"use":"sourceIP","settings":{"cidrs":[]},"grants":["operator"]}`,
+		`{"use":"sourceIP","settings":{"cidrs":["10.0.0.0/8"]},"grants":["root"]}`,
+		`{"use":"sourceIP","settings":{"cidrs":["10.0.0.0/8"]},"grants":[]}`,
+		`{"use":"sourceIP","settings":{"cidrs":["10.0.0.0/8"],"names":["a"]},"grants":["operator"]}`,
+		`{"use":"keyName","settings":{"names":["a"]},"grants":[{"allowHeaderFlag":"No-Capture"}]}`,
+		`{"use":"keyName","settings":{"names":["a"]},"grants":[{"model":"a","allowHeaderFlag":"b"}]}`,
+		`{"use":"header","settings":{},"grants":["operator"]}`,
+		`{"use":"rules","settings":{"rules":[]}}`,
+		`{"use":"rules","settings":{"rules":[{"when":"keyName(a)"}]}}`,
+		`{"use":"rules","settings":{"rules":[{"when":"","grants":["operator"]}]}}`,
+		`{"use":"rules","settings":{"rules":[{"when":"keyName(a)","grants":["inference"]}]},"grants":["operator"]}`,
+	} {
+		if err := validate(bad); err == nil {
+			t.Errorf("%s: expected a validation error", bad)
+		}
 	}
 }
