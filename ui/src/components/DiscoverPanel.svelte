@@ -218,7 +218,7 @@
         <div class="rounded-lg border hover:bg-muted/50">
           <button class="w-full text-left px-4 py-3 cursor-pointer" onclick={() => void toggleRepo(repo.id)}>
             <div class="flex justify-between items-start gap-2">
-              <span class="font-semibold break-all">{repo.id}</span>
+              <span class="font-semibold break-all text-base">{repo.id}</span>
               <span
                 class="shrink-0 text-muted-foreground hover:text-foreground"
                 title="Model details"
@@ -240,7 +240,7 @@
                 </svg>
               </span>
             </div>
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground mt-1">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground mt-1">
               {#if repo.pipelineTag}
                 <Tag class="px-1.5 border">{repo.pipelineTag}</Tag>
               {/if}
@@ -282,15 +282,15 @@
               {:else if repoFiles.length === 0}
                 <p class="text-muted-foreground pt-2">No GGUF files found in this repo.</p>
               {:else}
-                <table class="w-full mt-2">
+                <table class="w-full mt-2 text-base">
                   <tbody>
                     {#each repoFiles as file (file.name)}
                       {@const fit = rateModelFit(file.size, hardware)}
-                      <tr>
+                      <tr class="rounded transition-colors hover:bg-muted">
                         <td class="break-all">{file.name}</td>
                         <td class="w-20">{file.quant}</td>
                         <td class="w-24 text-right">{formatBytes(file.size)}</td>
-                        <td class="w-56 text-right whitespace-nowrap">
+                        <td class="w-56 text-right whitespace-nowrap py-1">
                           {#if fit.level !== "unknown"}
                             <span class="relative group inline-block mr-2">
                               <span
