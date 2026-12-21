@@ -1244,6 +1244,17 @@
             "default": "llama-server --port ${PORT} -m ${MODEL_PATH}",
             "description": "Command template for config entries auto-added after a download completes. ${MODEL_PATH} is replaced with the downloaded file path; other macros are written as-is and resolve normally on config load."
         },
+        "hubSuggest": {
+            "type": ["object", "null"],
+            "properties": {
+                "backend": {"type": "string", "enum": ["off", "api", "cli"], "default": "off"},
+                "model": {"type": "string"},
+                "apiKey": {"type": "string"},
+                "command": {"type": "string"}
+            },
+            "additionalProperties": false,
+            "description": "LLM fit suggestions in Discover: backend off disables them (heuristic badges only); api calls an Anthropic-compatible messages endpoint with model and apiKey; cli runs command per request with the prompt in $PROMPT and reads the verdict from stdout."
+        },
         "apiKeys": {
             "type": "array",
             "items": {

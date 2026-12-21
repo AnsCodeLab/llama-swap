@@ -71,6 +71,22 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	if config.HubCmdTemplate == "" {
 		config.HubCmdTemplate = "llama-server --port ${PORT} -m ${MODEL_PATH}"
 	}
+	switch config.HubSuggest.Backend {
+	case "", "off":
+	case "api":
+		if config.HubSuggest.Model == "" {
+			return Config{}, fmt.Errorf("hubSuggest.model is required with backend \"api\"")
+		}
+		if config.HubSuggest.APIKey == "" {
+			return Config{}, fmt.Errorf("hubSuggest.apiKey is required with backend \"api\"")
+		}
+	case "cli":
+		if config.HubSuggest.Command == "" {
+			return Config{}, fmt.Errorf("hubSuggest.command is required with backend \"cli\" (e.g. \"omp -p\" or \"claude -p\")")
+		}
+	default:
+		return Config{}, fmt.Errorf("hubSuggest.backend must be \"off\", \"api\", or \"cli\", got %q", config.HubSuggest.Backend)
+	}
 	if config.ModelsDir != "" && !filepath.IsAbs(config.ModelsDir) {
 		return Config{}, fmt.Errorf("modelsDir must be an absolute path, got %q", config.ModelsDir)
 	}

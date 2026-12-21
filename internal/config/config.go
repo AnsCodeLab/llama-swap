@@ -317,6 +317,13 @@ type Config struct {
 	ModelsDir      string `yaml:"modelsDir"`
 	HubToken       string `yaml:"hubToken"`
 	HubCmdTemplate string `yaml:"hubCmdTemplate"`
+
+	// HubSuggest configures the LLM that rates whether a download fits
+	// this hardware. Backend is "off" (heuristic badges only), "api" (an
+	// Anthropic-compatible chat-completions call), or "cli" (a local
+	// command such as omp or claude run per request).
+	HubSuggest HubSuggestConfig `yaml:"hubSuggest"`
+
 	// upstream controls behaviour of the /upstream passthrough endpoint
 	Upstream UpstreamConfig `yaml:"upstream"`
 
@@ -327,6 +334,14 @@ type Config struct {
 	// It is runtime state, not user configuration, so it must never appear in
 	// rendered configuration output.
 	tailcatEnabled bool
+}
+
+// HubSuggestConfig selects how the server asks an LLM whether a model fits.
+type HubSuggestConfig struct {
+	Backend string `yaml:"backend"`
+	Model   string `yaml:"model"`
+	APIKey  string `yaml:"apiKey"`
+	Command string `yaml:"command"`
 }
 
 // SetTailcatEnabled records whether this process has a Tailcat listener.

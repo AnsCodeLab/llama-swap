@@ -260,6 +260,19 @@ macros:
 # - optional, default: llama-server --port ${PORT} -m ${MODEL_PATH}
 #hubCmdTemplate: "${llama-server} --port ${PORT} -m ${MODEL_PATH}"
 
+# hubSuggest: ask an LLM whether a download fits this hardware, shown per
+# file next to the heuristic badge. Suggestions are cached for an hour.
+# - optional, default: off (heuristic badges only)
+# - backend api: POSTs to the Anthropic messages API with model and apiKey
+#   (supports env macros, e.g. ${env.ANTHROPIC_API_KEY})
+# - backend cli: runs command per request with the prompt in $PROMPT and
+#   reads VERDICT/REASON lines from stdout, e.g. command: omp -p "$PROMPT"
+#hubSuggest:
+#  backend: off
+#  model: "claude-haiku-4-5"
+#  apiKey: ${env.ANTHROPIC_API_KEY}
+#  command: omp -p "$PROMPT"
+
 # apiKeys: require an API key on every route (the UI, metrics, and inference
 # endpoints alike) except /health and /wol-health, which always stay open
 # - optional, default: []

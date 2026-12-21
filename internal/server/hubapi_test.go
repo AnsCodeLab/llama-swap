@@ -76,6 +76,44 @@ func TestHubAPI_Hardware(t *testing.T) {
 	assert.Equal(t, "Test GPU", hw.GpuName)
 }
 
+func TestHubAPI_SuggestDisabled(t *testing.T) {
+	srv := newHubTestServer(t, "modelsDir: /tmp\nmodels: {}\n")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/hub/suggest",
+		strings.NewReader(`{"repo":"o/m","file":"m.gguf"}`)))
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
+func TestHubAPI_SuggestValidation(t *testing.T) {
+	srv := newHubTestServer(t, "modelsDir: /tmp\nmodels: {}\nhubSuggest:\n  backend: cli\n  command: \"printf 'VERDICT: fit\\\\nREASON: Test says yes.\\\\n'\"\n")
+	for _, body := range []string{
+		`{}`,
+		`{"repo":"o/m"}`,
+		`{"repo":"../evil","file":"m.gguf"}`,
+		`{"repo":"o/m","file":"sub/m.gguf"}`,
+		`not json`,
+	} {
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/hub/suggest", strings.NewReader(body)))
+		assert.Equal(t, http.StatusBadRequest, w.Code, body)
+	}
+}
+
+func TestHubAPI_SuggestSuccess(t *testing.T) {
+	srv := newHubTestServer(t, "modelsDir: /tmp\nmodels: {}\nhubSuggest:\n  backend: cli\n  command: \"printf 'VERDICT: fit\\\\nREASON: Test says yes.\\\\n'\"\n")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/hub/suggest",
+		strings.NewReader(`{"repo":"org/model","file":"model-Q4_K_M.gguf","sizeBytes":5000000000,"quant":"Q4_K_M"}`)))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var out struct {
+		Verdict string `json:"verdict"`
+		Reason  string `json:"reason"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+	assert.Equal(t, "fit", out.Verdict)
+	assert.Contains(t, out.Reason, "Test says yes")
+}
+
 func TestHubAPI_RejectsInvalidRepoName(t *testing.T) {
 	srv := newHubTestServer(t, "modelsDir: /tmp\nmodels: {}\n")
 	srv.SetHubManager(hub.NewManager(hub.Options{}))

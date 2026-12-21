@@ -90,6 +90,9 @@ type Server struct {
 	peer  router.PeerRouter
 
 	hub *hub.Manager
+	// suggester rates fit via LLM; nil when hubSuggest is off. Built in
+	// routes() so a config reload picks up backend changes.
+	suggester *hub.CachedSuggester
 
 	// configPath is the config.yaml path, used by /api/settings/* handlers
 	// to persist API key and auth credential changes. Empty when the server
@@ -632,11 +635,13 @@ func (s *Server) routes() {
 
 	// HuggingFace hub model downloads (fork feature): search, download, and
 	// manage GGUF models from the Discover UI, plus hardware-fit ratings.
+	s.suggester = hub.NewCachedSuggester(s.cfg.HubSuggest)
 	rt.handleFunc("GET /api/hub/popular", grant.Operator, s.handleHubPopular)
 	rt.handleFunc("GET /api/hub/search", grant.Operator, s.handleHubSearch)
 	rt.handleFunc("GET /api/hub/repo/{repo...}", grant.Operator, s.handleHubRepo)
 	rt.handleFunc("GET /api/hub/detail/{repo...}", grant.Operator, s.handleHubDetail)
 	rt.handleFunc("GET /api/hub/downloads", grant.Operator, s.handleHubDownloads)
+	rt.handleFunc("POST /api/hub/suggest", grant.Operator, s.handleHubSuggest)
 	rt.handleFunc("POST /api/hub/download", grant.Operator, s.handleHubDownload)
 	rt.handleFunc("POST /api/hub/download/cancel", grant.Operator, s.handleHubDownloadCancel)
 	rt.handleFunc("POST /api/hub/downloads/clear", grant.Operator, s.handleHubDownloadsClear)

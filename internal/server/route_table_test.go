@@ -84,6 +84,7 @@ func TestServer_RouteAccess(t *testing.T) {
 		"POST /api/hub/downloads/clear":         operator,
 		"POST /api/hub/delete":                  operator,
 		"GET /api/hub/hardware":                 operator,
+		"POST /api/hub/suggest":                 operator,
 		"GET /api/settings/auth":                operator,
 		"POST /api/settings/auth":               operator,
 		"GET /api/settings/apikeys":             operator,

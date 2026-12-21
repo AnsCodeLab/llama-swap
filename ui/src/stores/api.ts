@@ -717,6 +717,29 @@ export async function revealApiKey(id: string): Promise<string> {
   return result.key;
 }
 
+export interface HubSuggestVerdict {
+  verdict: "fit" | "tight" | "too-large";
+  reason: string;
+}
+
+export async function getHubSuggest(
+  repo: string,
+  file: HubFile,
+  pipelineTag?: string,
+): Promise<HubSuggestVerdict> {
+  return hubFetch<HubSuggestVerdict>("/api/hub/suggest", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      repo,
+      file: file.name,
+      sizeBytes: file.size,
+      quant: file.quant,
+      pipelineTag: pipelineTag ?? "",
+    }),
+  });
+}
+
 export async function getHubTokenStatus(): Promise<{ configured: boolean }> {
   return hubFetch<{ configured: boolean }>("/api/settings/hub");
 }

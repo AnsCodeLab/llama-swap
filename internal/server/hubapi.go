@@ -234,6 +234,71 @@ func (s *Server) handleHubDelete(w http.ResponseWriter, r *http.Request) {
 	sendJSON(w, map[string]any{"deleted": deleted, "skipped": skipped})
 }
 
+// suggestEnabled gates the LLM suggest endpoint: a backend must be
+// configured. Unlike downloads it needs no modelsDir, but it spends money
+// (API) or machine time (CLI), so it stays behind auth like the mutations.
+func (s *Server) suggestEnabled(w http.ResponseWriter, r *http.Request) bool {
+	if s.suggester == nil {
+		swaputil.SendResponse(w, r, http.StatusServiceUnavailable,
+			"fit suggestions are disabled: configure hubSuggest in the configuration file")
+		return false
+	}
+	return true
+}
+
+// handleHubSuggest asks the configured LLM whether one download fits this
+// hardware. The UI passes the file facts it already has; hardware comes from
+// the server so clients cannot fake it into a wrong verdict.
+func (s *Server) handleHubSuggest(w http.ResponseWriter, r *http.Request) {
+	if !s.suggestEnabled(w, r) {
+		return
+	}
+	var req struct {
+		Repo        string `json:"repo"`
+		File        string `json:"file"`
+		SizeBytes   int64  `json:"sizeBytes"`
+		Quant       string `json:"quant"`
+		PipelineTag string `json:"pipelineTag"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "expected JSON body with repo and file")
+		return
+	}
+	if req.Repo == "" || req.File == "" {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "repo and file are required")
+		return
+	}
+	if strings.Contains(req.Repo, "..") || strings.Contains(req.File, "..") ||
+		strings.ContainsAny(req.File, "/\\") {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid repo or file")
+		return
+	}
+	suggestReq := hub.SuggestRequest{
+		Repo: req.Repo, File: req.File, SizeBytes: req.SizeBytes,
+		Quant: req.Quant, PipelineTag: req.PipelineTag,
+	}
+	if s.hardware != nil {
+		suggestReq.RamMB = int(s.hardware.Memory.CapacityBytes / (1024 * 1024))
+		for _, a := range s.hardware.Accelerators {
+			if a.Memory.CapacityBytes == nil {
+				continue
+			}
+			if mb := int(*a.Memory.CapacityBytes / (1024 * 1024)); mb > suggestReq.VramMB {
+				suggestReq.VramMB = mb
+				if a.Model != nil {
+					suggestReq.GpuName = *a.Model
+				}
+			}
+		}
+	}
+	verdict, err := s.suggester.Suggest(r.Context(), suggestReq)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadGateway, fmt.Sprintf("suggestion failed: %v", err))
+		return
+	}
+	sendJSON(w, map[string]any{"verdict": verdict.Verdict, "reason": verdict.Reason})
+}
+
 // handleHubHardware reports the machine's memory so the UI can rate model
 // fit. Not gated on modelsDir: it is plain hardware info.
 func (s *Server) handleHubHardware(w http.ResponseWriter, r *http.Request) {

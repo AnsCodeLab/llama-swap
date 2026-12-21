@@ -2,6 +2,7 @@
   import { hubPopular, hubSearch, hubRepoFiles, hubDownload, hubHardware, hubCancelDownload, hubClearDownloads, downloads, HubDisabledError } from "../stores/api";
   import RepoDetailDialog from "./RepoDetailDialog.svelte";
   import GgufGuideDialog from "./GgufGuideDialog.svelte";
+  import SuggestBadge from "./SuggestBadge.svelte";
   import { rateModelFit, typeHint, supportsToolCalling, type Hardware } from "../lib/modelFit";
   import type { HubRepo, HubFile } from "../lib/types";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -307,6 +308,7 @@
                                 {fit.reason}
                               </span>
                             </span>
+                            <SuggestBadge repo={repo.id} file={file} pipelineTag={repo.pipelineTag} />
                           {/if}
                           {#if file.downloaded || completedFiles.has(`${repo.id}/${file.name}`)}
                             <Tag class="bg-success/15 text-success">Downloaded</Tag>
