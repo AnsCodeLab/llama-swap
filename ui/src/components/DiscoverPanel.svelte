@@ -246,13 +246,13 @@
                 <Tag class="px-1.5 border">{repo.pipelineTag}</Tag>
               {/if}
               {#if typeHint(repo.pipelineTag)}
-                <Tag class="px-1.5 border border-amber-500/50 text-amber-700 dark:text-amber-400">
+                <Tag class="px-1.5 border-amber-600 bg-amber-600 text-white">
                   {typeHint(repo.pipelineTag)}
                 </Tag>
               {/if}
               {#if supportsToolCalling(repo.tags)}
                 <span
-                  class="rounded-md border border-teal-500/50 bg-teal-500/15 px-1.5 py-0.5 text-xs font-medium text-teal-700 dark:text-teal-300"
+                  class="rounded-md border border-teal-600 bg-teal-600 px-1.5 py-0.5 text-xs font-medium text-white"
                   title="Tagged by the uploader as supporting tool/function calling. Not verified by llama-swap, so check the model card."
                 >
                   tool calling
@@ -311,9 +311,9 @@
                             <SuggestBadge repo={repo.id} file={file} pipelineTag={repo.pipelineTag} />
                           {/if}
                           {#if file.downloaded || completedFiles.has(`${repo.id}/${file.name}`)}
-                            <Tag class="bg-success/15 text-success">Downloaded</Tag>
+                            <Tag class="bg-green-600 text-white">Downloaded</Tag>
                           {:else if activeFiles.has(`${repo.id}/${file.name}`)}
-                            <Tag class="bg-warning/15 text-warning">downloading</Tag>
+                            <Tag class="bg-amber-600 text-white">downloading</Tag>
                           {:else}
                             <Button variant="outline" size="sm" onclick={() => void startDownload(repo.id, file)}>Download</Button>
                           {/if}
